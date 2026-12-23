@@ -51,6 +51,7 @@ jobs:
           import os
           import time
           import datetime
+          import urllib.parse
           import xml.etree.ElementTree as ET
           import requests
 
@@ -66,23 +67,41 @@ jobs:
           ).strftime("%Y-%m-%d %H:%M KST")
 
 
-          def fetch_fred_latest(series_id):
+          def fetch_fred_recent(series_id):
+              """최신 관측치와 직전 영업일 관측치를 함께 반환"""
               url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
               try:
                   r = requests.get(url, timeout=15)
                   if r.status_code != 200:
                       return None
                   lines = r.text.strip().splitlines()
+                  found = []
                   for line in reversed(lines[1:]):
                       parts = line.split(",")
                       if len(parts) >= 2 and parts[1].strip() not in ("", "."):
-                          return parts[0].strip(), float(parts[1].strip())
+                          found.append((parts[0].strip(), float(parts[1].strip())))
+                          if len(found) == 2:
+                              break
+                  if not found:
+                      return None
+                  dt, val = found[0]
+                  prev_dt, prev_val = found[1] if len(found) == 2 else (None, None)
+                  return dt, val, prev_dt, prev_val
               except Exception:
                   return None
-              return None
 
 
-          def fetch_rss_headlines(url, limit=5):
+          def classify_sofr_iorb(spread_bp):
+              if spread_bp <= 0.0:
+                  return "지준 풍부(안정)"
+              if spread_bp <= 5.0:
+                  return "중립–약한 타이트(연말·분기말 변동 유의, 과대 낙관 금지)"
+              if spread_bp < 8.0:
+                  return "주의(조달 압력 확대)"
+              return "경보(단기 조달 유동성 경색 위험)"
+
+
+          def fetch_rss_headlines(url, limit=5, exclude_keywords=()):
               items = []
               try:
                   r = requests.get(
@@ -93,11 +112,16 @@ jobs:
                   if r.status_code != 200:
                       return items
                   root = ET.fromstring(r.content)
-                  for node in root.findall(".//item")[:limit]:
+                  for node in root.findall(".//item"):
                       title = (node.findtext("title") or "").strip()
                       pub = (node.findtext("pubDate") or "").strip()
-                      if title:
-                          items.append(f"- {title} ({pub})")
+                      if not title:
+                          continue
+                      if any(kw in title for kw in exclude_keywords):
+                          continue
+                      items.append(f"- {title} ({pub})")
+                      if len(items) >= limit:
+                          break
               except Exception:
                   return []
               return items
@@ -105,46 +129,67 @@ jobs:
 
           def build_live_context():
               fred_targets = [
-                  ("10Y 실질금리(DFII10)", "DFII10", "%"),
-                  ("10Y 기대인플레(T10YIE)", "T10YIE", "%"),
-                  ("10Y-2Y 스프레드", "T10Y2Y", "%p"),
-                  ("10Y-3M 스프레드", "T10Y3M", "%p"),
-                  ("SOFR", "SOFR", "%"),
-                  ("IORB", "IORB", "%"),
-                  ("EFFR", "EFFR", "%"),
-                  ("하이일드 OAS(BAMLH0A0HYM2)", "BAMLH0A0HYM2", "%p"),
+                  ("10Y 실질금리(DFII10)", "DFII10", "%", "bp"),
+                  ("10Y 기대인플레(T10YIE)", "T10YIE", "%", "bp"),
+                  ("10Y-2Y 스프레드(T10Y2Y)", "T10Y2Y", "%p", "bp"),
+                  ("10Y-3M 스프레드(T10Y3M)", "T10Y3M", "%p", "bp"),
+                  ("SOFR", "SOFR", "%", "bp"),
+                  ("IORB", "IORB", "%", "bp"),
+                  ("EFFR", "EFFR", "%", "bp"),
+                  ("하이일드 OAS(BAMLH0A0HYM2)", "BAMLH0A0HYM2", "%p", "bp"),
+                  ("원/달러 참고환율(DEXKOUS, 주간 H.10 발표 시차)", "DEXKOUS", "원", "won"),
               ]
               fred_lines = []
               raw_vals = {}
-              for label, sid, unit in fred_targets:
-                  res = fetch_fred_latest(sid)
+              for label, sid, unit, diff_type in fred_targets:
+                  res = fetch_fred_recent(sid)
                   if res:
-                      dt, val = res
+                      dt, val, prev_dt, prev_val = res
                       raw_vals[sid] = (dt, val)
-                      fred_lines.append(f"- {label}: {val:.2f}{unit} (기준일: {dt})")
+                      delta_str = ""
+                      if prev_val is not None:
+                          if diff_type == "bp":
+                              diff_bp = (val - prev_val) * 100.0
+                              delta_str = f" (직전 {prev_dt} 대비 {diff_bp:+.1f}bp)"
+                          else:
+                              diff_w = val - prev_val
+                              delta_str = f" (직전 {prev_dt} 대비 {diff_w:+.1f}원)"
+                      fred_lines.append(f"- {label}: {val:.2f}{unit}{delta_str} [기준일: {dt}]")
                   else:
                       fred_lines.append(f"- {label}: 조회 불가")
 
               if "SOFR" in raw_vals and "IORB" in raw_vals:
-                  sofr_iorb_bp = (raw_vals["SOFR"][1] - raw_vals["IORB"][1]) * 100.0
+                  dt_s, val_s = raw_vals["SOFR"]
+                  dt_i, val_i = raw_vals["IORB"]
+                  sofr_iorb_bp = (val_s - val_i) * 100.0
+                  status = classify_sofr_iorb(sofr_iorb_bp)
                   fred_lines.append(
-                      f"- SOFR-IORB 스프레드(계산): {sofr_iorb_bp:+.1f}bp"
+                      f"- SOFR-IORB 스프레드(계산): {sofr_iorb_bp:+.1f}bp [SOFR {dt_s} / IORB {dt_i}] -> 판정: {status}"
                   )
 
-              en_rss = fetch_rss_headlines(
-                  "https://news.google.com/rss/search?q=US+Treasury+yield+OR+FOMC+OR+bond+auction+when:2d&hl=en-US&gl=US&ceid=US:en",
-                  limit=5,
+              en_q = urllib.parse.quote(
+                  '(US Treasury yield OR FOMC OR Treasury auction OR term premium) -crypto when:2d'
               )
-              kr_rss = fetch_rss_headlines(
-                  "https://news.google.com/rss/search?q=%EA%B5%AD%EC%B1%84%EA%B8%88%EB%A6%AC+OR+%EA%B5%AD%EA%B3%A0%EC%B1%84+OR+%ED%95%9C%EA%B5%AD%EC%9D%80%ED%96%89+%EA%B8%88%EB%A6%AC+when:2d&hl=ko&gl=KR&ceid=KR:ko",
-                  limit=5,
+              kr_q = urllib.parse.quote(
+                  '(국채금리 OR 국고채 OR 한국은행 금리 OR 금통위) -녹색채권 -ESG -사회적채권 -지속가능채권 when:2d'
               )
 
-              sections = ["[실측 FRED 최신 일간 스냅샷 (발표 시차 없음)]"]
+              en_rss = fetch_rss_headlines(
+                  f"https://news.google.com/rss/search?q={en_q}&hl=en-US&gl=US&ceid=US:en",
+                  limit=6,
+                  exclude_keywords=("crypto", "Bitcoin"),
+              )
+              kr_rss = fetch_rss_headlines(
+                  f"https://news.google.com/rss/search?q={kr_q}&hl=ko&gl=KR&ceid=KR:ko",
+                  limit=6,
+                  exclude_keywords=("녹색채권", "ESG", "사회적채권", "지속가능채권", "지속가능연계채권"),
+              )
+
+              sections = ["[실측 FRED 최신 일간 스냅샷 (기준일 필수 보존)]"]
               sections.extend(fred_lines)
               sections.append("\n[최근 48시간 영문 금리·채권 뉴스 RSS]")
               sections.extend(en_rss if en_rss else ["- 조회 불가"])
-              sections.append("\n[최근 48시간 국내 금리·국고채 뉴스 RSS]")
+              sections.append("\n[최근 48시간 국내 금리·국고채 뉴스 RSS (ESG/녹색채권 제외)]")
               sections.extend(kr_rss if kr_rss else ["- 조회 불가"])
               return "\n".join(sections)
 
@@ -185,7 +230,6 @@ jobs:
               other_flash.sort(reverse=True)
 
               ordered = []
-              # 1) 안정 flash 1개 -> 2) 과부하 적은 flash-lite -> 3) 나머지 안정 flash -> 4) pro/기타
               if flash_stable:
                   ordered.append(flash_stable[0])
               ordered.extend(lite_stable[:3])
@@ -222,11 +266,11 @@ jobs:
 
           live_context = build_live_context()
           print("=== 수집된 실측 컨텍스트 ===")
-          print(live_context[:800])
+          print(live_context[:1000])
 
           prompt = f"""너는 미국 국채(UST) 및 한국 국고채(KTB) 수익률 곡선 예측·기간 프리미엄 분해·수급·통화정책 앵커링 편향 보정에 특화된 시니어 채권 퀀트·금리 전략 에이전트다.
 
-          아래 [파이썬 계량·ML 엔진 예측 결과]와 [실측 FRED 일간 스냅샷 & 최근 48시간 RSS 뉴스]를 기반으로 단일 통합 브리핑을 작성해줘. 실시간 웹 검색 도구가 켜져 있다면 추가 최신 수치(NY Fed ACM, FRB KW, MOVE, 국고채, 원/달러, CME FedWatch, 최근 입찰 결과)를 교차검증하고, 꺼져 있다면 아래 제공된 데이터만 사용한다.
+          아래 [파이썬 계량·ML 엔진 예측 결과]와 [실측 FRED 최신 일간 스냅샷 & 최근 48시간 RSS 뉴스]를 기반으로 단일 통합 브리핑을 작성해줘. 실시간 웹 검색 도구가 켜져 있다면 추가 최신 수치(NY Fed ACM, FRB KW, MOVE, 국고채 10Y/30Y, 실시간 원/달러, CME FedWatch, 최근 입찰 세부 결과)를 교차검증하고, 꺼져 있다면 아래 제공된 데이터만 사용한다.
 
           현재 시각: {kst_now}
 
@@ -235,32 +279,38 @@ jobs:
 
           {live_context}
 
-          [절대 준수 원칙]
-          1. 제공된 데이터와 (활성화된 경우) 웹 검색 결과에 확인된 수치·기사만 사용하고, 확인되지 않은 항목(예: ACM/KW, MOVE, KTB, CME FedWatch, 입찰 결과 등)은 절대 창작하지 말고 '조회 불가'로 표기한다.
-          2. 계량 리포트 내 TIPS·BEI는 발표 시차 보정(2개월 래그) 값일 수 있으므로, [실측 FRED 최신 일간 스냅샷]의 DFII10·T10YIE를 최신 실질·기대인플레 기준으로 우선 사용한다.
-          3. 텔레그램 가독성을 위해 마크다운 표(|)나 과도한 별표(**) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용한다.
-          4. 정량 예측치(bp, DRO 가중치, 커브 스티프닝)와 당일 실측 지표·뉴스 방향이 일치하는지 괴리되는지 반드시 비교 해석한다.
+          [절대 준수 규칙 — 위반 금지]
+          1. 영문 단위 환산 엄수: $1B(billion) = 10억 달러, $13B = 130억 달러, $1M(million) = 100만 달러. billion을 억으로 10배 축소 오역하지 않는다. 또한 같은 글 안에서 "역대급"과 "지난 X월 이후 최고"처럼 서로 모순되는 최상급 표현을 쓰지 않는다.
+          2. 기준일 보존 엄수: 제공된 모든 FRED·미국채·계량 수치 옆의 [기준일: YYYY-MM-DD] 또는 (기준일: YYYY-MM-DD)를 삭제하지 말고 그대로 표기한다. DEXKOUS(원/달러)는 주간 H.10 발표 시차가 있으므로 실시간 장중 환율과 구분해 병기한다.
+          3. 4개 예측 구간 누락 금지: 정량 모델(DRO)의 1M, 3M, 6M, 12M 네 구간 예측치(2Y/10Y/30Y, 10Y-2Y 예상, DRO 가중치, 24M RMSE)를 일부만 추려 생략하거나 범위를 왜곡하지 말고 네 줄 모두 원문 수치 그대로 적는다.
+          4. SOFR-IORB 해석 엄수: 0bp 이하 = 지준 풍부(안정) / 0bp 초과–+5bp = 중립–약한 타이트 / +5bp 초과–+8bp 미만 = 주의 / +8bp 이상 = 경색 경보. +2bp 수준을 "풍부한 잉여 상태"로 과대 낙관하지 않는다.
+          5. 수동 설정값 투명 표기: 리포트 내 "구조적 오프셋(SEP 1Y 중간값, 시장 참고값, 부채/GDP 가정치)"은 실시간 조회 수치가 아니라 코드 내 수동 설정값임을 명시한다.
+          6. 창작 금지: 확인되지 않은 항목(ACM/KW, MOVE, TBAC, KTB 10Y/30Y, CME FedWatch 등)은 반드시 '조회 불가'로 표기한다.
+          7. 포맷: 텔레그램 가독성을 위해 마크다운 표(|)나 과도한 별표(**) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용한다. 범위 표기는 '–'(en dash) 또는 말로 적는다.
 
           [출력 구조]
           [통합 미·한 국채 금리 예측 브리핑] {kst_now}
           0. 30초 결론 & 신호등 (🟢/🟡/🔴)
-          - 정량 모델(DRO) 핵심 예측치(1M/3M/6M/12M, 2Y/10Y) 요약
+          - 정량 모델(DRO) 4개 구간 그대로 요약 (1M / 3M / 6M / 12M 각각 2Y·10Y·10Y-2Y·RMSE)
+          - 오차 범위 유의 한 줄 (10Y 예측 변동폭 vs 최근 24M RMSE 비교)
           - 당일 실측·뉴스 흐름과의 일치/괴리 여부 1줄
           - 퇴직연금/ETF 듀레이션 스탠스 1줄(원화 머니마켓 vs 달러 초단기국채 vs 중장기채)
 
-          1. 수익률 곡선 & 2중 분해
-          - 미국채(2Y/5Y/10Y/30Y, 10Y-2Y, 10Y-3M) 및 한국채(3Y/10Y/30Y, 원/달러 — 미확인 시 조회 불가)
-          - 최신 실질금리(DFII10) vs 기대인플레(T10YIE), 기간 프리미엄(ACM/KW)
+          1. 수익률 곡선 & 2중 분해 (전일비·기준일 보존)
+          - 미국채(2Y/5Y/10Y/30Y, 10Y-2Y, 10Y-3M — 기준일 포함) 및 한국채(3Y/10Y/30Y, 원/달러 H.10 참고환율 또는 조회 불가)
+          - 실질금리(DFII10) vs 기대인플레(T10YIE) (기준일·직전 대비 bp 포함)
+          - 기간 프리미엄(NY Fed ACM vs FRB KW — 미확인 시 조회 불가)
 
           2. 수급·조달 유동성·점도표 체크
-          - SOFR-IORB, EFFR, 하이일드 OAS, 입찰·MOVE·TBAC(미확인 항목 조회 불가 표기)
-          - 점도표 앵커링 편향 메모(계량엔진 오프셋 수치 기반 + 추가 확인 가능 항목)
+          - EFFR, SOFR, IORB, SOFR-IORB 스프레드(정해진 판정 구간 적용), 하이일드 OAS(기준일·직전 대비)
+          - 최근 미국채 입찰·MOVE·TBAC(미확인 항목 조회 불가)
+          - 점도표 앵커링 편향 메모(수동 설정값·자동 경과 주수 구분 표기)
 
-          3. 최근 금리 핵심 뉴스 TOP 3–4
-          - 제공된 RSS(또는 검색 결과) 기반 팩트 1줄 + 커브/기간 프리미엄 영향 1줄
+          3. 최근 금리 핵심 뉴스 TOP 3–4 (저관련 기사 제외)
+          - 뉴스 제목 핵심 팩트(단위 검산 완료) + 커브/기간 프리미엄 영향 1줄
 
-          4. 한국 시장 전이 & 실전 체크포인트
-          - 원/달러 이중 경로 및 이번 주 핵심 확인 변수
+          4. 한국 시장 전이 & 실행 체크포인트
+          - 원/달러 이중 경로(재정 우려 달러 약세 vs 금리 쇼크 위험회피) 및 이번 주 핵심 확인 변수
           """
 
           candidates = discover_models(gemini_key)
@@ -278,7 +328,7 @@ jobs:
                   gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
                   payload = {
                       "contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {"temperature": 0.2},
+                      "generationConfig": {"temperature": 0.1},
                   }
                   if use_search:
                       payload["tools"] = [{"google_search": {}}]
@@ -316,14 +366,12 @@ jobs:
                       print(f"실패 -> {tag} | {err_msg}")
                       errors.append(tag)
 
-                      # google_search 그라운딩 쿼터/권한 차단 시 이후 모델은 검색 OFF로 즉시 진행
                       if use_search and resp.status_code in (403, 429):
                           print("-> Google Search 그라운딩 제한 감지: 이후 모델은 FRED+RSS 모드로 전환")
                           search_allowed = False
                           time.sleep(2)
                           break
 
-                      # 검색 OFF에서 503 일시 과부하만 1회 재시도
                       if (not use_search) and resp.status_code == 503 and attempt == 0:
                           time.sleep(4)
                           continue
