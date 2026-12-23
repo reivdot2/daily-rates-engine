@@ -67,8 +67,8 @@ jobs:
           ).strftime("%Y-%m-%d %H:%M KST")
 
 
-          def fetch_fred_recent(series_id):
-              """최신 관측치와 직전 영업일 관측치를 함께 반환"""
+          def fetch_fred_recent(series_id, max_obs=6):
+              """최신 관측치부터 최대 max_obs개의 유효 (날짜, 값) 튜플 반환"""
               url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
               try:
                   r = requests.get(url, timeout=15)
@@ -80,13 +80,9 @@ jobs:
                       parts = line.split(",")
                       if len(parts) >= 2 and parts[1].strip() not in ("", "."):
                           found.append((parts[0].strip(), float(parts[1].strip())))
-                          if len(found) == 2:
+                          if len(found) >= max_obs:
                               break
-                  if not found:
-                      return None
-                  dt, val = found[0]
-                  prev_dt, prev_val = found[1] if len(found) == 2 else (None, None)
-                  return dt, val, prev_dt, prev_val
+                  return found if found else None
               except Exception:
                   return None
 
@@ -101,7 +97,7 @@ jobs:
               return "경보(단기 조달 유동성 경색 위험)"
 
 
-          def fetch_rss_headlines(url, limit=5, exclude_keywords=()):
+          def fetch_rss_headlines(url, limit=6, exclude_keywords=()):
               items = []
               try:
                   r = requests.get(
@@ -129,34 +125,51 @@ jobs:
 
           def build_live_context():
               fred_targets = [
-                  ("10Y 실질금리(DFII10)", "DFII10", "%", "bp"),
-                  ("10Y 기대인플레(T10YIE)", "T10YIE", "%", "bp"),
-                  ("10Y-2Y 스프레드(T10Y2Y)", "T10Y2Y", "%p", "bp"),
-                  ("10Y-3M 스프레드(T10Y3M)", "T10Y3M", "%p", "bp"),
-                  ("SOFR", "SOFR", "%", "bp"),
-                  ("IORB", "IORB", "%", "bp"),
-                  ("EFFR", "EFFR", "%", "bp"),
-                  ("하이일드 OAS(BAMLH0A0HYM2)", "BAMLH0A0HYM2", "%p", "bp"),
-                  ("원/달러 참고환율(DEXKOUS, 주간 H.10 발표 시차)", "DEXKOUS", "원", "won"),
+                  ("10Y 실질금리(DFII10)", "DFII10", "%", "bp", False),
+                  ("10Y 기대인플레(T10YIE)", "T10YIE", "%", "bp", False),
+                  ("10Y 기간프리미엄-KW(THREEFYTP10, 주간 갱신)", "THREEFYTP10", "%", "bp", True),
+                  ("10Y-2Y 스프레드(T10Y2Y)", "T10Y2Y", "%p", "bp", False),
+                  ("10Y-3M 스프레드(T10Y3M)", "T10Y3M", "%p", "bp", False),
+                  ("SOFR", "SOFR", "%", "bp", False),
+                  ("IORB", "IORB", "%", "bp", False),
+                  ("EFFR", "EFFR", "%", "bp", False),
+                  ("하이일드 OAS(BAMLH0A0HYM2)", "BAMLH0A0HYM2", "%p", "bp", False),
+                  ("원/달러 참고환율(DEXKOUS, 주간 H.10 발표 시차)", "DEXKOUS", "원", "won", False),
               ]
               fred_lines = []
               raw_vals = {}
-              for label, sid, unit, diff_type in fred_targets:
-                  res = fetch_fred_recent(sid)
-                  if res:
-                      dt, val, prev_dt, prev_val = res
+              for label, sid, unit, diff_type, show_weekly in fred_targets:
+                  obs = fetch_fred_recent(sid, max_obs=6)
+                  if obs:
+                      dt, val = obs[0]
                       raw_vals[sid] = (dt, val)
-                      delta_str = ""
-                      if prev_val is not None:
+                      parts_str = []
+                      if len(obs) >= 2:
+                          prev_dt, prev_val = obs[1]
                           if diff_type == "bp":
                               diff_bp = (val - prev_val) * 100.0
-                              delta_str = f" (직전 {prev_dt} 대비 {diff_bp:+.1f}bp)"
+                              parts_str.append(f"직전 {prev_dt} 대비 {diff_bp:+.1f}bp")
                           else:
                               diff_w = val - prev_val
-                              delta_str = f" (직전 {prev_dt} 대비 {diff_w:+.1f}원)"
-                      fred_lines.append(f"- {label}: {val:.2f}{unit}{delta_str} [기준일: {dt}]")
+                              parts_str.append(f"직전 {prev_dt} 대비 {diff_w:+.1f}원")
+                      if show_weekly and len(obs) >= 6:
+                          wk_dt, wk_val = obs[5]
+                          wk_bp = (val - wk_val) * 100.0
+                          parts_str.append(f"5영업일 전 {wk_dt} 대비 {wk_bp:+.1f}bp")
+                      delta_str = f" ({', '.join(parts_str)})" if parts_str else ""
+                      fmt_val = f"{val:.3f}" if sid == "THREEFYTP10" else f"{val:.2f}"
+                      fred_lines.append(f"- {label}: {fmt_val}{unit}{delta_str} [기준일: {dt}]")
                   else:
                       fred_lines.append(f"- {label}: 조회 불가")
+
+              if "DFII10" in raw_vals and "T10YIE" in raw_vals:
+                  dt_r, val_r = raw_vals["DFII10"]
+                  dt_b, val_b = raw_vals["T10YIE"]
+                  implied_10y = val_r + val_b
+                  mismatch_note = " (기준일 일치)" if dt_r == dt_b else f" (시차 유의: DFII10 {dt_r} vs T10YIE {dt_b})"
+                  fred_lines.append(
+                      f"- 실질+기대인플레 합산(DFII10+T10YIE): {implied_10y:.2f}%{mismatch_note}"
+                  )
 
               if "SOFR" in raw_vals and "IORB" in raw_vals:
                   dt_s, val_s = raw_vals["SOFR"]
@@ -168,7 +181,7 @@ jobs:
                   )
 
               en_q = urllib.parse.quote(
-                  '(US Treasury yield OR FOMC OR Treasury auction OR term premium) -crypto when:2d'
+                  '(US Treasury yield OR FOMC OR Treasury auction OR buyback OR term premium) -crypto when:2d'
               )
               kr_q = urllib.parse.quote(
                   '(국채금리 OR 국고채 OR 한국은행 금리 OR 금통위) -녹색채권 -ESG -사회적채권 -지속가능채권 when:2d'
@@ -266,11 +279,11 @@ jobs:
 
           live_context = build_live_context()
           print("=== 수집된 실측 컨텍스트 ===")
-          print(live_context[:1000])
+          print(live_context[:1400])
 
           prompt = f"""너는 미국 국채(UST) 및 한국 국고채(KTB) 수익률 곡선 예측·기간 프리미엄 분해·수급·통화정책 앵커링 편향 보정에 특화된 시니어 채권 퀀트·금리 전략 에이전트다.
 
-          아래 [파이썬 계량·ML 엔진 예측 결과]와 [실측 FRED 최신 일간 스냅샷 & 최근 48시간 RSS 뉴스]를 기반으로 단일 통합 브리핑을 작성해줘. 실시간 웹 검색 도구가 켜져 있다면 추가 최신 수치(NY Fed ACM, FRB KW, MOVE, 국고채 10Y/30Y, 실시간 원/달러, CME FedWatch, 최근 입찰 세부 결과)를 교차검증하고, 꺼져 있다면 아래 제공된 데이터만 사용한다.
+          아래 [파이썬 계량·ML 엔진 예측 결과]와 [실측 FRED 최신 일간 스냅샷 & 최근 48시간 RSS 뉴스]를 기반으로 단일 통합 브리핑을 작성해줘. 실시간 웹 검색 도구가 켜져 있다면 추가 최신 수치(NY Fed ACM, MOVE, 국고채 3Y/10Y/30Y, 실시간 원/달러, CME FedWatch, 최근 입찰 세부 결과)를 교차검증하고, 꺼져 있다면 아래 제공된 데이터만 사용한다.
 
           현재 시각: {kst_now}
 
@@ -280,37 +293,39 @@ jobs:
           {live_context}
 
           [절대 준수 규칙 — 위반 금지]
-          1. 영문 단위 환산 엄수: $1B(billion) = 10억 달러, $13B = 130억 달러, $1M(million) = 100만 달러. billion을 억으로 10배 축소 오역하지 않는다. 또한 같은 글 안에서 "역대급"과 "지난 X월 이후 최고"처럼 서로 모순되는 최상급 표현을 쓰지 않는다.
-          2. 기준일 보존 엄수: 제공된 모든 FRED·미국채·계량 수치 옆의 [기준일: YYYY-MM-DD] 또는 (기준일: YYYY-MM-DD)를 삭제하지 말고 그대로 표기한다. DEXKOUS(원/달러)는 주간 H.10 발표 시차가 있으므로 실시간 장중 환율과 구분해 병기한다.
+          1. 영문 단위 환산 엄수: $1B(billion) = 10억 달러, $6B = 60억 달러, $13B = 130억 달러, $1M(million) = 100만 달러. billion을 억으로 10배 축소 오역하지 않는다. 또한 같은 글 안에서 "역대급"과 "지난 X월 이후 최고"처럼 서로 모순되는 최상급 표현을 쓰지 않는다.
+          2. 기준일 보존 엄수: 제공된 모든 FRED·미국채·계량 수치 옆의 [기준일: YYYY-MM-DD] 또는 (기준일: YYYY-MM-DD)를 삭제하지 말고 그대로 표기한다. DFII10과 T10YIE의 기준일이 다르면 시차를 명시한다. DEXKOUS(원/달러)는 주간 H.10 발표 시차가 있으므로 실시간 장중 환율과 구분해 병기한다.
           3. 4개 예측 구간 누락 금지: 정량 모델(DRO)의 1M, 3M, 6M, 12M 네 구간 예측치(2Y/10Y/30Y, 10Y-2Y 예상, DRO 가중치, 24M RMSE)를 일부만 추려 생략하거나 범위를 왜곡하지 말고 네 줄 모두 원문 수치 그대로 적는다.
           4. SOFR-IORB 해석 엄수: 0bp 이하 = 지준 풍부(안정) / 0bp 초과–+5bp = 중립–약한 타이트 / +5bp 초과–+8bp 미만 = 주의 / +8bp 이상 = 경색 경보. +2bp 수준을 "풍부한 잉여 상태"로 과대 낙관하지 않는다.
           5. 수동 설정값 투명 표기: 리포트 내 "구조적 오프셋(SEP 1Y 중간값, 시장 참고값, 부채/GDP 가정치)"은 실시간 조회 수치가 아니라 코드 내 수동 설정값임을 명시한다.
-          6. 창작 금지: 확인되지 않은 항목(ACM/KW, MOVE, TBAC, KTB 10Y/30Y, CME FedWatch 등)은 반드시 '조회 불가'로 표기한다.
-          7. 포맷: 텔레그램 가독성을 위해 마크다운 표(|)나 과도한 별표(**) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용한다. 범위 표기는 '–'(en dash) 또는 말로 적는다.
+          6. 창작 금지: 제공된 데이터·검색 결과에 없는 세부 수치(예: NY Fed ACM, MOVE, TBAC, KTB 10Y/30Y, CME FedWatch, RSS 제목에 없는 응찰률 세부치 등)는 절대 추측·창작하지 말고 반드시 '조회 불가'로 표기한다.
+          7. 포맷: 텔레그램 가독성을 위해 마크다운 표(|)나 과도한 별표(**) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용한다. 범위 표기는 '–'(en dash) 또는 말로 적고 ASCII 물결표(~)는 쓰지 않는다.
 
           [출력 구조]
           [통합 미·한 국채 금리 예측 브리핑] {kst_now}
           0. 30초 결론 & 신호등 (🟢/🟡/🔴)
-          - 정량 모델(DRO) 4개 구간 그대로 요약 (1M / 3M / 6M / 12M 각각 2Y·10Y·10Y-2Y·RMSE)
+          - 정량 모델(DRO) 4개 구간 그대로 요약 (1M / 3M / 6M / 12M 각각 2Y·10Y·10Y-2Y·가중치·RMSE)
           - 오차 범위 유의 한 줄 (10Y 예측 변동폭 vs 최근 24M RMSE 비교)
           - 당일 실측·뉴스 흐름과의 일치/괴리 여부 1줄
           - 퇴직연금/ETF 듀레이션 스탠스 1줄(원화 머니마켓 vs 달러 초단기국채 vs 중장기채)
 
           1. 수익률 곡선 & 2중 분해 (전일비·기준일 보존)
           - 미국채(2Y/5Y/10Y/30Y, 10Y-2Y, 10Y-3M — 기준일 포함) 및 한국채(3Y/10Y/30Y, 원/달러 H.10 참고환율 또는 조회 불가)
-          - 실질금리(DFII10) vs 기대인플레(T10YIE) (기준일·직전 대비 bp 포함)
-          - 기간 프리미엄(NY Fed ACM vs FRB KW — 미확인 시 조회 불가)
+          - 실질금리(DFII10) vs 기대인플레(T10YIE) 및 합산치(기준일·직전 대비 bp 포함)
+          - 기간 프리미엄: FRB Kim-Wright(THREEFYTP10, 직전 및 5영업일 변화·기준일 포함) / NY Fed ACM(미확인 시 조회 불가)
 
           2. 수급·조달 유동성·점도표 체크
           - EFFR, SOFR, IORB, SOFR-IORB 스프레드(정해진 판정 구간 적용), 하이일드 OAS(기준일·직전 대비)
-          - 최근 미국채 입찰·MOVE·TBAC(미확인 항목 조회 불가)
+          - 최근 미국채 입찰·바이백·MOVE·TBAC(미확인 항목 조회 불가)
           - 점도표 앵커링 편향 메모(수동 설정값·자동 경과 주수 구분 표기)
 
           3. 최근 금리 핵심 뉴스 TOP 3–4 (저관련 기사 제외)
-          - 뉴스 제목 핵심 팩트(단위 검산 완료) + 커브/기간 프리미엄 영향 1줄
+          - 뉴스 핵심 팩트(출처·날짜·단위 검산 완료) + 커브/기간 프리미엄 영향 1줄
 
-          4. 한국 시장 전이 & 실행 체크포인트
-          - 원/달러 이중 경로(재정 우려 달러 약세 vs 금리 쇼크 위험회피) 및 이번 주 핵심 확인 변수
+          4. 오늘 브리핑에서 건져 쓸 진짜 시그널 3가지
+          - 시그널 1 [실질금리·기간 프리미엄·수급]: DFII10·T10YIE·THREEFYTP10(5영업일 추세)·바이백/입찰 뉴스를 묶어 "지금 장기금리를 움직이는 진짜 주범이 인플레인지 실질금리/듀레이션 수급인지" 2–3줄로 냉정하게 해석
+          - 시그널 2 [한국 전이·환율·신용]: DEXKOUS(또는 실시간 환율)·HY OAS·한은/국내 금리 뉴스를 연결해 "미국 고금리 고착 시 국내 금리 하방 경직성과 원/달러 이중 경로(달러 약세 vs 위험회피)"를 2–3줄로 해석
+          - 시그널 3 [모델 노이즈 경계·실전 듀레이션 실행 결론]: 정량 모델 10Y 예측 변동폭이 RMSE 대비 의미 있는지 구분하고, 연말·휴일 저유동성/다가오는 핵심 지표 노이즈 주의사항과 퇴직연금 ETF(원화 머니마켓 vs 달러 초단기국채 3개월 이하 vs 중장기채) 대응 방향 2–3줄로 마무리
           """
 
           candidates = discover_models(gemini_key)
@@ -336,63 +351,4 @@ jobs:
                   max_attempts = 1 if use_search else 2
                   for attempt in range(max_attempts):
                       try:
-                          resp = requests.post(gemini_url, json=payload, timeout=60)
-                      except requests.RequestException as e:
-                          tag = f"{model}(s={int(use_search)}):{type(e).__name__}"
-                          print(f"실패 -> {tag}")
-                          errors.append(tag)
-                          break
-
-                      if resp.status_code == 200:
-                          data = resp.json()
-                          cands = data.get("candidates") or []
-                          parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
-                          text_out = "\n".join(
-                              p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p
-                          ).strip()
-                          if text_out:
-                              final_text = text_out
-                              used_model = model
-                              used_mode = "실시간 웹 검색" if use_search else "FRED 실측+RSS"
-                              print(f"성공 -> {model} (mode={used_mode})")
-                              break
-                          tag = f"{model}(s={int(use_search)}):empty"
-                          print(f"실패 -> {tag}")
-                          errors.append(tag)
-                          break
-
-                      err_msg = extract_error_msg(resp)
-                      tag = f"{model}(s={int(use_search)}):{resp.status_code}"
-                      print(f"실패 -> {tag} | {err_msg}")
-                      errors.append(tag)
-
-                      if use_search and resp.status_code in (403, 429):
-                          print("-> Google Search 그라운딩 제한 감지: 이후 모델은 FRED+RSS 모드로 전환")
-                          search_allowed = False
-                          time.sleep(2)
-                          break
-
-                      if (not use_search) and resp.status_code == 503 and attempt == 0:
-                          time.sleep(4)
-                          continue
-                      break
-
-                  if final_text:
-                      break
-              if final_text:
-                  break
-
-          if final_text:
-              final_text = f"{final_text}\n\n[생성 메타: {used_model} | 모드: {used_mode}]"
-          else:
-              err_summary = ", ".join(errors[:8])
-              final_text = (
-                  f"[Gemini 통합 생성 실패: {err_summary}]\n"
-                  f"(상세 사유는 GitHub Actions 로그에서 확인 가능)\n\n"
-                  f"{live_context}\n\n"
-                  f"{quant_report}"
-              )
-
-          send_telegram(final_text)
-          print("텔레그램 전송 완료")
-          EOF
+                          resp = requests.post
