@@ -149,4 +149,166 @@ jobs:
               if "DFII10" in raw and "T10YIE" in raw:
                   dr, vr = raw["DFII10"]
                   db, vb = raw["T10YIE"]
-                  mnote
+                  mnote = " (기준일 일치)" if dr == db else f" (시차 유의: DFII10 {dr} vs T10YIE {db})"
+                  lines.append(f"- 실질+기대인플레 합산(DFII10+T10YIE): {vr + vb:.2f}%{mnote}")
+
+              if "SOFR" in raw and "IORB" in raw:
+                  ds, vs = raw["SOFR"]
+                  di, vi = raw["IORB"]
+                  sp = (vs - vi) * 100.0
+                  dnote = "기준일 일치" if ds == di else f"시차 유의: SOFR {ds} vs IORB {di} — IORB는 보통 FOMC 변경일 외 고정"
+                  lines.append(f"- SOFR-IORB 스프레드(계산): {sp:+.1f}bp [{dnote}] -> 판정: {classify_sofr_iorb(sp)}")
+
+              en_q = urllib.parse.quote("(US Treasury yield OR FOMC OR Treasury auction OR buyback OR term premium) -crypto when:2d")
+              kr_q = urllib.parse.quote("(국채금리 OR 국고채 OR 한국은행 금리 OR 금통위) -녹색채권 -ESG -사회적채권 -지속가능채권 -지속가능연계채권 when:2d")
+              en_rss = fetch_rss_headlines(f"https://news.google.com/rss/search?q={en_q}&hl=en-US&gl=US&ceid=US:en", 6, ("crypto", "Bitcoin"))
+              kr_rss = fetch_rss_headlines(f"https://news.google.com/rss/search?q={kr_q}&hl=ko&gl=KR&ceid=KR:ko", 6, ("녹색채권", "ESG", "사회적채권", "지속가능채권", "지속가능연계채권"))
+
+              out = ["[실측 FRED 최신 일간 스냅샷 (기준일 필수 보존)]"] + lines
+              out += ["\n[최근 48시간 영문 금리·채권 뉴스 RSS (제목·게시시각만 제공)]"] + (en_rss or ["- 조회 불가"])
+              out += ["\n[최근 48시간 국내 금리·국고채 뉴스 RSS (제목·게시시각만 제공, ESG/녹색채권 제외)]"] + (kr_rss or ["- 조회 불가"])
+              return "\n".join(out)
+
+          def discover_models(api_key):
+              excl = ("image", "audio", "tts", "thinking", "embed", "live", "robotics", "computer-use", "exp", "learnlm", "gemma")
+              lite_s, flash_s, pro_s, other_f = [], [], [], []
+              try:
+                  r = requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=20)
+                  if r.status_code != 200:
+                      return ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+                  for m in r.json().get("models", []):
+                      name = m.get("name", "").replace("models/", "")
+                      if "generateContent" not in m.get("supportedGenerationMethods", []):
+                          continue
+                      if any(t in name for t in excl):
+                          continue
+                      unstable = any(t in name for t in ("preview", "latest"))
+                      if "flash-lite" in name:
+                          (other_f if unstable else lite_s).append(name)
+                      elif "flash" in name:
+                          (other_f if unstable else flash_s).append(name)
+                      elif "pro" in name and not unstable:
+                          pro_s.append(name)
+              except Exception:
+                  return ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+              for lst in (lite_s, flash_s, pro_s, other_f):
+                  lst.sort(reverse=True)
+              ordered = ([flash_s[0]] if flash_s else []) + lite_s[:3] + flash_s[1:4] + pro_s[:1] + other_f[:1]
+              deduped = list(dict.fromkeys(ordered))
+              return deduped or ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+
+          def send_telegram(text):
+              url = f"https://api.telegram.org/bot{token}/sendMessage"
+              for i in range(0, len(text), 3900):
+                  resp = requests.post(url, json={"chat_id": chat_id, "text": text[i : i + 3900]}, timeout=20)
+                  resp.raise_for_status()
+
+          live_context = build_live_context()
+          print("=== 수집된 실측 컨텍스트 ===")
+          print(live_context[:1400])
+
+          prompt = f"""너는 미국 국채(UST) 및 한국 국고채(KTB) 수익률 곡선 예측·기간 프리미엄 분해·수급·통화정책 앵커링 편향 보정에 특화된 시니어 채권 퀀트·금리 전략 에이전트다.
+
+          아래 [파이썬 계량·ML 엔진 예측 결과]와 [실측 FRED 최신 일간 스냅샷 & 최근 48시간 RSS 뉴스]를 기반으로 단일 통합 브리핑을 작성해줘. 실시간 웹 검색 도구가 켜져 있다면 추가 최신 수치(NY Fed ACM, MOVE, 국고채 3Y/10Y/30Y, 실시간 원/달러, CME FedWatch, 최근 입찰 세부 결과)를 교차검증하고, 꺼져 있다면 아래 제공된 데이터만 사용한다.
+
+          현재 시각: {kst_now}
+
+          [파이썬 계량·ML 엔진 예측 결과]
+          {quant_report}
+
+          {live_context}
+
+          [절대 준수 규칙 — 위반 금지]
+          1. 영문 단위 환산 엄수: $1B(billion)=10억 달러, $6B=60억 달러, $13B=130억 달러, $1M(million)=100만 달러. billion을 억으로 10배 축소 오역하지 않는다. 또한 같은 글 안에서 "역대급"과 "지난 X월 이후 최고"처럼 모순되는 최상급 표현을 쓰지 않는다.
+          2. 기준일 보존·정확한 표현: 제공된 모든 FRED·미국채·계량 수치 옆의 [기준일: YYYY-MM-DD]를 삭제하지 말고 그대로 표기한다. DFII10과 T10YIE, SOFR과 IORB의 기준일이 다르면 시차를 명시한다. DEXKOUS(원/달러)는 주간 H.10 발표 시차 참고치이므로 실시간 장중 환율과 구분하고 당일 '위험선호 안정/위험회피' 근거로 단정하지 않는다. 관측치(예: 10Y 5.02%) 자체를 "5.02%를 상회"라고 쓰지 말고 "5.02% 기록(5%대 안착)"처럼 정확히 적는다.
+          3. 4개 예측 구간 누락 금지: 정량 모델(DRO)의 1M, 3M, 6M, 12M 네 구간 예측치(2Y/10Y/30Y, 10Y-2Y 예상, DRO 가중치, 24M RMSE)를 생략하거나 왜곡하지 말고 네 줄 모두 원문 수치 그대로 적는다.
+          4. SOFR-IORB 해석 엄수: 0bp 이하=지준 풍부(안정) / 0bp 초과–+5bp=중립–약한 타이트 / +5bp 초과–+8bp 미만=주의 / +8bp 이상=경색 경보. +2bp 수준을 "풍부한 잉여 상태"로 과대 낙관하지 않는다.
+          5. 수동 설정값 투명 표기: 리포트 내 "구조적 오프셋(SEP 1Y 중간값, 시장 참고값, 부채/GDP 가정치)"은 실시간 조회 수치가 아니라 코드 내 수동 설정값임을 명시한다.
+          6. 창작·제목 밖 추측 절대 금지: 미확인 세부 수치(NY Fed ACM, MOVE, TBAC, KTB 10Y/30Y, CME FedWatch, 응찰률 세부치 등)는 반드시 '조회 불가'로 표기한다. RSS 뉴스는 제목과 게시 시각만 제공되므로, 제목에 직접 적혀 있지 않은 배경·원인·주가/외국인 수급·신저/신고 표현(예: "증시 반등", "외국인 매도", "8개월 최저" 등)을 절대 추측해 덧붙이지 않는다.
+          7. 포맷: 텔레그램 가독성을 위해 마크다운 표(|)나 과도한 별표(**) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용한다. 범위는 '–'(en dash) 또는 말로 적고 ASCII 물결표는 쓰지 않는다.
+
+          [출력 구조]
+          [통합 미·한 국채 금리 예측 브리핑] {kst_now}
+          0. 30초 결론 & 신호등 (🟢/🟡/🔴)
+          - 정량 모델(DRO) 4개 구간 요약 (1M / 3M / 6M / 12M 각각 2Y·10Y·30Y·10Y-2Y·가중치·RMSE)
+          - 오차 범위 유의 1줄 (10Y 예측 변동폭 vs 최근 24M RMSE 비교)
+          - 당일 실측·뉴스 흐름과의 일치/괴리 여부 1줄
+          - 퇴직연금/ETF 듀레이션 스탠스 1줄 (원화 머니마켓 vs 달러 초단기국채 vs 중장기채)
+
+          1. 수익률 곡선 & 2중 분해 (전일비·기준일 보존)
+          - 미국채(2Y/5Y/10Y/30Y, 10Y-2Y, 10Y-3M — 기준일 포함) 및 한국채(3Y/10Y/30Y, 원/달러 H.10 참고환율 또는 조회 불가)
+          - 실질금리(DFII10) vs 기대인플레(T10YIE) 및 합산치(기준일·직전 대비 bp·시차 여부)
+          - 기간 프리미엄: FRB Kim-Wright(THREEFYTP10, 직전·5영업일 변화·기준일) / NY Fed ACM(미확인 시 조회 불가)
+
+          2. 수급·조달 유동성·점도표 체크
+          - EFFR, SOFR, IORB, SOFR-IORB 스프레드(기준일 시차·판정 구간 적용), 하이일드 OAS(기준일·직전 대비)
+          - 최근 미국채 입찰·바이백·MOVE·TBAC(미확인 항목 조회 불가)
+          - 점도표 앵커링 편향 메모(수동 설정값·자동 경과 주수 구분 표기)
+
+          3. 최근 금리 핵심 뉴스 TOP 3–4 (저관련 기사 제외, 제목 기반 팩트만)
+          - 기사 원제목·출처·게시시각 + 제목에 명시된 팩트(단위 검산) + 일반적 메커니즘 기준 커브/기간 프리미엄 영향 1줄 (제목 밖 창작 금지)
+
+          4. 오늘 브리핑에서 건져 쓸 진짜 시그널 3가지
+          - 시그널 1 [실질금리·기간 프리미엄·수급]: DFII10·T10YIE·THREEFYTP10(5영업일 추세)·바이백/입찰 뉴스를 묶어 "지금 장기금리를 움직이는 주동력이 인플레인지 실질금리/듀레이션 수급인지" 2–3줄 해석
+          - 시그널 2 [한국 전이·환율·신용]: DEXKOUS(주간 시차 참고치임을 명시하고 당일 위험선호/회피 근거로 단정 금지)·HY OAS·한은/국내 금리 뉴스를 연결해 "미국 고금리 고착 시 국내 금리 하방 경직성과 원/달러 이중 경로(재정 우려발 달러 약세 vs 금리 급등발 위험회피)"를 조건부 2–3줄 해석
+          - 시그널 3 [모델 노이즈 경계·실전 듀레이션 실행 결론]: 정량 모델 10Y 예측 변동폭이 RMSE 대비 의미 있는지 구분하고, 연말·휴일 저유동성/다가오는 핵심 지표 노이즈 주의사항과 퇴직연금 ETF(원화 머니마켓 vs 달러 초단기국채 3개월 이하 vs 중장기채) 대응 방향 2–3줄 마무리
+          """
+
+          candidates = discover_models(gemini_key)
+          print(f"호출 후보 모델 순서: {candidates}")
+          final_text, used_model, used_mode, errors, search_allowed = None, "", "", [], True
+
+          for model in candidates:
+              modes = [True, False] if search_allowed else [False]
+              for use_search in modes:
+                  url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                  payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1}}
+                  if use_search:
+                      payload["tools"] = [{"google_search": {}}]
+                  for attempt in range(1 if use_search else 2):
+                      try:
+                          resp = requests.post(url, json=payload, timeout=60)
+                      except requests.RequestException as e:
+                          tag = f"{model}(s={int(use_search)}):{type(e).__name__}"
+                          print(f"실패 -> {tag}")
+                          errors.append(tag)
+                          break
+                      if resp.status_code == 200:
+                          cands = resp.json().get("candidates") or []
+                          parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+                          text_out = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p).strip()
+                          if text_out:
+                              final_text, used_model = text_out, model
+                              used_mode = "실시간 웹 검색" if use_search else "FRED 실측+RSS"
+                              print(f"성공 -> {model} (mode={used_mode})")
+                              break
+                          errors.append(f"{model}(s={int(use_search)}):empty")
+                          break
+                      try:
+                          emsg = (resp.json().get("error") or {}).get("message", "")[:90]
+                      except Exception:
+                          emsg = ""
+                      tag = f"{model}(s={int(use_search)}):{resp.status_code}"
+                      print(f"실패 -> {tag} | {emsg}")
+                      errors.append(tag)
+                      if use_search and resp.status_code in (403, 429):
+                          search_allowed = False
+                          time.sleep(2)
+                          break
+                      if (not use_search) and resp.status_code == 503 and attempt == 0:
+                          time.sleep(4)
+                          continue
+                      break
+                  if final_text:
+                      break
+              if final_text:
+                  break
+
+          if final_text:
+              final_text = f"{final_text}\n\n[생성 메타: {used_model} | 모드: {used_mode}]"
+          else:
+              final_text = f"[Gemini 통합 생성 실패: {', '.join(errors[:8])}]\n\n{live_context}\n\n{quant_report}"
+
+          send_telegram(final_text)
+          print("텔레그램 전송 완료")
+          EOF
