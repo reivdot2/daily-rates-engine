@@ -48,7 +48,10 @@ jobs:
       - name: 3) Gemini API로 통합 브리핑 생성 및 텔레그램 전송
         run: |
           python - <<'EOF'
-          import os, datetime, requests
+          import os
+          import time
+          import datetime
+          import requests
 
           token = os.environ["TELEGRAM_BOT_TOKEN"]
           chat_id = os.environ["TELEGRAM_CHAT_ID"]
@@ -57,7 +60,7 @@ jobs:
           with open("latest_rate_forecast.md", "r", encoding="utf-8") as f:
               quant_report = f.read()
 
-          kst_now = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).strftime("%Y-%m-%d %H:%M KST")
+          kst_now = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)).strftime("%Y-%m-%d %H:%M KST")
 
           prompt = f"""너는 미국 국채(UST) 및 한국 국고채(KTB) 수익률 곡선 예측·기간 프리미엄 분해·수급·통화정책 앵커링 편향 보정에 특화된 시니어 채권 퀀트·금리 전략 에이전트다.
 
@@ -88,34 +91,42 @@ jobs:
           - 최근 미국채 입찰·재무부 발행·MOVE·SOFR-IORB 동향
           - 시장 내재 경로(CME FedWatch) vs 최신 FOMC 점도표(SEP) 괴리
 
-          3. 직전 24시간 금리 핵심 뉴스 TOP 3~4
+          3. 직전 24시간 금리 핵심 뉴스 TOP 3–4
           - 팩트(수치) + 커브/기간 프리미엄 영향 1줄 + 출처
 
           4. 한국 시장 전이 & 실행 체크포인트
           - 원/달러 이중 경로 및 향후 7일 핵심 일정(KST)
           """
 
-          # 사용 가능한 Gemini 모델 자동 탐색 (404 방지)
-          list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={gemini_key}"
-          list_resp = requests.get(list_url, timeout=20)
-          candidates = []
-          if list_resp.status_code == 200:
-              for m in list_resp.json().get("models", []):
-                  name = m.get("name", "").replace("models/", "")
-                  methods = m.get("supportedGenerationMethods", [])
-                  if "generateContent" not in methods:
-                      continue
-                  if "flash" in name and not any(x in name for x in ["image", "audio", "tts", "lite", "thinking", "exp"]):
-                      candidates.append(name)
-              candidates.sort(reverse=True)
+          # 사용 가능한 Gemini 모델 자동 탐색 (안정 버전 우선, -latest는 후순위)
+          stable_candidates, other_candidates = [], []
+          try:
+              list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={gemini_key}"
+              list_resp = requests.get(list_url, timeout=20)
+              if list_resp.status_code == 200:
+                  for m in list_resp.json().get("models", []):
+                      name = m.get("name", "").replace("models/", "")
+                      methods = m.get("supportedGenerationMethods", [])
+                      if "generateContent" not in methods:
+                          continue
+                      if "flash" in name and not any(x in name for x in ["image", "audio", "tts", "thinking", "exp"]):
+                          if "latest" in name:
+                              other_candidates.append(name)
+                          else:
+                              stable_candidates.append(name)
+                  stable_candidates.sort(reverse=True)
+                  other_candidates.sort(reverse=True)
+          except requests.RequestException:
+              pass
 
-          for fallback in ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]:
+          candidates = stable_candidates + other_candidates
+          for fallback in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]:
               if fallback not in candidates:
                   candidates.append(fallback)
 
           final_text = None
-          last_err = ""
-          for model in candidates[:4]:
+          errors = []
+          for model in candidates[:6]:
               gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
               for use_search in (True, False):
                   payload = {
@@ -124,20 +135,38 @@ jobs:
                   }
                   if use_search:
                       payload["tools"] = [{"google_search": {}}]
-                  resp = requests.post(gemini_url, json=payload, timeout=90)
-                  if resp.status_code == 200:
-                      data = resp.json()
-                      parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                      text_out = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
-                      if text_out:
-                          final_text = text_out
+
+                  for attempt in range(2):  # 503/429 시 1회 재시도
+                      try:
+                          resp = requests.post(gemini_url, json=payload, timeout=90)
+                      except requests.RequestException as e:
+                          errors.append(f"{model}(s={int(use_search)}):{type(e).__name__}")
                           break
-                  else:
-                      last_err = f"{model} (search={use_search}): HTTP {resp.status_code}"
+
+                      if resp.status_code == 200:
+                          data = resp.json()
+                          parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                          text_out = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+                          if text_out:
+                              final_text = text_out
+                              break
+                          errors.append(f"{model}(s={int(use_search)}):empty")
+                          break
+
+                      if resp.status_code in (429, 503) and attempt == 0:
+                          time.sleep(5)
+                          continue
+
+                      errors.append(f"{model}(s={int(use_search)}):{resp.status_code}")
+                      break
+
+                  if final_text:
+                      break
               if final_text:
                   break
 
           if not final_text:
+              last_err = ", ".join(errors[-6:])
               final_text = f"[Gemini 통합 생성 실패: {last_err}]\n\n{quant_report}"
 
           # 텔레그램 4,096자 제한 대응 (안전하게 3,900자 단위로 분할 전송)
