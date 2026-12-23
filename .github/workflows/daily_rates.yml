@@ -351,4 +351,63 @@ jobs:
                   max_attempts = 1 if use_search else 2
                   for attempt in range(max_attempts):
                       try:
-                          resp = requests.post
+                          resp = requests.post(gemini_url, json=payload, timeout=60)
+                      except requests.RequestException as e:
+                          tag = f"{model}(s={int(use_search)}):{type(e).__name__}"
+                          print(f"실패 -> {tag}")
+                          errors.append(tag)
+                          break
+
+                      if resp.status_code == 200:
+                          data = resp.json()
+                          cands = data.get("candidates") or []
+                          parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+                          text_out = "\n".join(
+                              p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p
+                          ).strip()
+                          if text_out:
+                              final_text = text_out
+                              used_model = model
+                              used_mode = "실시간 웹 검색" if use_search else "FRED 실측+RSS"
+                              print(f"성공 -> {model} (mode={used_mode})")
+                              break
+                          tag = f"{model}(s={int(use_search)}):empty"
+                          print(f"실패 -> {tag}")
+                          errors.append(tag)
+                          break
+
+                      err_msg = extract_error_msg(resp)
+                      tag = f"{model}(s={int(use_search)}):{resp.status_code}"
+                      print(f"실패 -> {tag} | {err_msg}")
+                      errors.append(tag)
+
+                      if use_search and resp.status_code in (403, 429):
+                          print("-> Google Search 그라운딩 제한 감지: 이후 모델은 FRED+RSS 모드로 전환")
+                          search_allowed = False
+                          time.sleep(2)
+                          break
+
+                      if (not use_search) and resp.status_code == 503 and attempt == 0:
+                          time.sleep(4)
+                          continue
+                      break
+
+                  if final_text:
+                      break
+              if final_text:
+                  break
+
+          if final_text:
+              final_text = f"{final_text}\n\n[생성 메타: {used_model} | 모드: {used_mode}]"
+          else:
+              err_summary = ", ".join(errors[:8])
+              final_text = (
+                  f"[Gemini 통합 생성 실패: {err_summary}]\n"
+                  f"(상세 사유는 GitHub Actions 로그에서 확인 가능)\n\n"
+                  f"{live_context}\n\n"
+                  f"{quant_report}"
+              )
+
+          send_telegram(final_text)
+          print("텔레그램 전송 완료")
+          EOF
