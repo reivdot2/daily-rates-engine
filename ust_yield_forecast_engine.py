@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 ust_yield_forecast_engine.py
-미국 국채 수익률 곡선 하이브리드 예측 엔진 (v1.0)
+미국 국채 수익률 곡선 하이브리드 예측 엔진 (v1.1)
 - Layer 1A: Rolling 60M FADNS (Diebold-Li DNS + Macro PCA + VAR(1))
 - Layer 1B: Macro Regime-Switching Weighting (High-Rate vs ZLB)
 - Layer 1C: Direct Multi-Output Random Forest (Lagged Macro + Policy Spreads)
 - Layer 1D: Distributionally Robust Forecast Combination (DRO: Ridge-MV + Tail ES)
-- Layer 1E: Structural Overlay (Duration Supply Offset + Stale Dot-Plot Anchoring Bias)
+- Layer 1E: Structural Overlay (Duration Supply Offset + Auto SEP Staleness)
 
 필요 패키지: pip install numpy pandas scikit-learn scipy requests
 """
@@ -14,8 +14,8 @@ ust_yield_forecast_engine.py
 from __future__ import annotations
 import io
 import warnings
-from datetime import datetime
-from typing import Dict, List, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -43,9 +43,9 @@ YIELD_SERIES: Dict[str, Tuple[str, float]] = {
     "30Y": ("DGS30", 360.0),
 }
 
-# 핵심 거시 변수 (FRED-MD 핵심 축: 정책금리·물가·생산·고용·금융여건·실질금리)
+# 핵심 거시 변수 (학습용)
 MACRO_SERIES: Dict[str, str] = {
-    "FFR": "FEDFUNDS",       # 연방기금금리 (정권 판별 + 정책 스프레드 기준)
+    "FFR": "FEDFUNDS",       # 월평균 연방기금금리 (학습/정권 판별용)
     "CPI": "CPIAUCSL",       # 소비자물가지수
     "CORE_PCE": "PCEPILFE",  # 근원 PCE 물가지수
     "INDPRO": "INDPRO",      # 산업생산지수
@@ -64,13 +64,13 @@ DRO_LOOKBACK = 24            # DRO 앙상블 오차 평가 윈도우 (24개월)
 HORIZONS = [1, 3, 6, 12]     # 예측 시계 (개월)
 MACRO_PUB_LAG = 2            # 발표 시차 방지 보수적 래그 (개월)
 
-# 구조적 오프셋 파라미터 (필요 시 최신 CBO/FOMC 발표값으로 수동 갱신)
+# 구조적 오프셋 파라미터 (분기 1회 FOMC SEP 발표 직후 아래 4개 값만 수동 갱신)
 STRUCTURAL_CONFIG = {
-    "expected_debt_gdp_delta_pp": 1.5,   # 향후 1년 GDP 대비 부채 증가 예상(%p)
-    "cbo_tp_bp_per_pp": 2.8,             # CBO(2026): 부채/GDP +1%p당 10Y TP +2.8bp
-    "sep_dot_median_1y": 4.60,           # 최신 FOMC SEP 1년 후 점도표 중간값(%)
-    "market_implied_1y": 4.35,           # 시장 내재(CME/선물) 1년 후 금리(%)
-    "weeks_since_sep": 2,                # 마지막 SEP 발표 후 경과 주수
+    "last_sep_date": "2026-12-09",      # 마지막 FOMC SEP 발표일 (YYYY-MM-DD)
+    "expected_debt_gdp_delta_pp": 1.5,  # 향후 1년 GDP 대비 부채 증가 가정치(%p)
+    "cbo_tp_bp_per_pp": 2.8,            # CBO(2026): 부채/GDP +1%p당 10Y TP +2.8bp
+    "sep_dot_median_1y": 4.60,          # 최신 FOMC SEP 1Y 후 점도표 중간값(%)
+    "market_implied_1y": 4.35,          # 시장 내재(선물/FedWatch) 1Y 후 참고값(%)
 }
 
 
@@ -89,7 +89,32 @@ def fetch_fred_series(series_id: str, start: str = "1995-01-01") -> pd.Series:
     return s[s.index >= start]
 
 
-def load_market_dataset() -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def fetch_fred_latest_obs(series_id: str) -> Optional[Tuple[str, float]]:
+    """시차 없는 단일 시계열 최신 관측치(날짜, 값) 조회 (헤더 표시용)"""
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+    try:
+        resp = requests.get(url, timeout=15)
+        if resp.status_code != 200:
+            return None
+        lines = resp.text.strip().splitlines()
+        for line in reversed(lines[1:]):
+            parts = line.split(",")
+            if len(parts) >= 2 and parts[1].strip() not in ("", "."):
+                return parts[0].strip(), float(parts[1].strip())
+    except Exception:
+        return None
+    return None
+
+
+def calc_weeks_since_sep(last_sep_date_str: str) -> Tuple[int, float]:
+    """KST 기준 마지막 FOMC SEP 발표일 이후 경과 일수·주수 자동 계산"""
+    sep_dt = datetime.strptime(last_sep_date_str, "%Y-%m-%d").date()
+    today_kst = (datetime.now(timezone.utc) + timedelta(hours=9)).date()
+    days = max(0, (today_kst - sep_dt).days)
+    return days, round(days / 7.0, 1)
+
+
+def load_market_dataset() -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     print("[1/5] FRED 수익률 곡선 및 거시 지표 수집 중...")
     daily_yields = {}
     for label, (sid, _) in YIELD_SERIES.items():
@@ -131,7 +156,7 @@ def load_market_dataset() -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     for tenor in ["6M", "1Y", "5Y", "10Y"]:
         m_feat[f"SPREAD_{tenor}_FFR"] = y_monthly[tenor] - ffr_now
 
-    return y_daily, y_monthly, m_feat.dropna()
+    return y_daily, y_monthly, m_raw, m_feat.dropna()
 
 
 # =============================================================================
@@ -180,10 +205,9 @@ def forecast_fadns_var(
     pca = PCA(n_components=n_macro_pcs)
     pcs = pca.fit_transform(m_scaled) * regime_macro_weight
 
-    X = np.hstack([betas.values, pcs])  # shape: (T, 3 + k)
+    X = np.hstack([betas.values, pcs])
     X_lag = X[:-1]
     X_cur = X[1:]
-    # Ridge 페널티(alpha=1e-2)로 소표본 VAR 발산 방지
     Z = np.column_stack([np.ones(len(X_lag)), X_lag])
     reg = np.eye(Z.shape[1]) * 1e-2
     reg[0, 0] = 0.0
@@ -211,7 +235,6 @@ def forecast_direct_rf(
 ) -> Tuple[np.ndarray, pd.Series]:
     """비선형 거시+금리 특성 기반 직접 예측 랜덤포레스트"""
     feat = pd.concat([y_hist, m_hist], axis=1)
-    # 타겟은 h개월 뒤 수익률 변화량(Δy)으로 학습하여 수준 외삽 오류 완화
     target_diff = y_hist.shift(-horizon) - y_hist
     valid = target_diff.dropna().index
     X_train = feat.loc[valid].values
@@ -236,10 +259,7 @@ def forecast_direct_rf(
 # 5. 분포 강건 앙상블 (DRO: Ridge Mean-Variance + Expected Shortfall)
 # =============================================================================
 def solve_dro_weights(errors: np.ndarray, ridge: float = 0.05, tail_alpha: float = 0.25) -> np.ndarray:
-    """
-    errors: shape (W, M) — 최근 W개월 동안 M개 모델(RW, FADNS, RF)의 예측 오차
-    최악 분포 꼬리손실(Expected Shortfall)과 정규화 오차 분산을 동시 최소화
-    """
+    """최근 W개월 오차 기준 꼬리손실(Expected Shortfall)과 정규화 분산 동시 최소화"""
     n_models = errors.shape[1]
     cov = np.cov(errors.T) + ridge * np.eye(n_models)
 
@@ -259,15 +279,19 @@ def solve_dro_weights(errors: np.ndarray, ridge: float = 0.05, tail_alpha: float
 
 
 def run_backtest_and_forecast(
-    y_monthly: pd.DataFrame, m_feat: pd.DataFrame
-) -> Tuple[Dict[int, Dict], pd.Series]:
-    """최근 24개월 롤링 백테스트로 모델별 오차를 측정하고 DRO 최적 가중치로 최종 예측"""
+    y_monthly: pd.DataFrame,
+    m_feat: pd.DataFrame,
+    current_policy_rate: float,
+) -> Tuple[Dict[int, Dict], pd.Series, pd.Series]:
+    """최근 24개월 롤링 백테스트로 DRO 최적 가중치 계산 및 최종 예측"""
     results: Dict[int, Dict] = {}
     top_features_all = pd.Series(dtype=float)
+    top_macro_features = pd.Series(dtype=float)
 
-    ffr_latest = float(m_feat["FFR"].iloc[-1])
-    regime_name, regime_w = detect_rate_regime(ffr_latest)
-    print(f"[2/5] 현재 금리 정권 판정: {regime_name} (FFR={ffr_latest:.2f}%, 거시가중={regime_w})")
+    regime_name, regime_w = detect_rate_regime(current_policy_rate)
+    print(f"[2/5] 현재 금리 정권 판정: {regime_name} (현재 정책금리={current_policy_rate:.2f}%, 거시가중={regime_w})")
+
+    yield_cols = set(y_monthly.columns)
 
     for h in HORIZONS:
         print(f"[3/5] 예측 시계 h={h}M 롤링 백테스트 및 DRO 가중치 계산 중...")
@@ -275,7 +299,6 @@ def run_backtest_and_forecast(
         n_total = len(y_monthly)
         start_idx = max(ROLLING_WINDOW + h + 2, n_total - DRO_LOOKBACK - h)
 
-        # 10년물 기준 최근 24개월 Out-of-Sample 오차 축적
         idx_10y = list(y_monthly.columns).index("10Y")
         for t in range(start_idx, n_total - h):
             y_win = y_monthly.iloc[t - ROLLING_WINDOW : t + 1]
@@ -295,7 +318,6 @@ def run_backtest_and_forecast(
         err_mat = np.column_stack([err_rw, err_fadns, err_rf])
         weights = solve_dro_weights(err_mat)
 
-        # 최신 시점 최종 예측
         y_now = y_monthly.iloc[-ROLLING_WINDOW:]
         m_now = m_feat.iloc[-ROLLING_WINDOW:]
         pred_rw = y_now.iloc[-1].values
@@ -303,6 +325,8 @@ def run_backtest_and_forecast(
         pred_rf, feat_imp = forecast_direct_rf(y_now, m_now, h)
         if h == 3:
             top_features_all = feat_imp.head(8)
+            macro_only = feat_imp.drop(labels=[c for c in feat_imp.index if c in yield_cols])
+            top_macro_features = macro_only.head(3)
 
         pred_dro = weights[0] * pred_rw + weights[1] * pred_fadns + weights[2] * pred_rf
         rmse_bps = np.sqrt(np.mean(err_mat ** 2, axis=0)) * 100.0
@@ -317,110 +341,32 @@ def run_backtest_and_forecast(
             "pred_dro": pd.Series(pred_dro, index=y_monthly.columns),
         }
 
-    return results, top_features_all
+    return results, top_features_all, top_macro_features
 
 
 # =============================================================================
-# 6. 구조적 오프셋(듀레이션 공급 + 점도표 앵커링 보정) 및 리포트 출력
+# 6. 구조적 오프셋(듀레이션 공급 + 점도표 앵커링 자동 경과주수) 및 리포트 생성
 # =============================================================================
-def compute_structural_overlays(horizon_months: int) -> Tuple[float, float]:
-    """
-    1) Vayanos-Vila / CBO 듀레이션 공급 오프셋 (10Y 기준, %p 단위)
-    2) Engstrom(2026) 점도표 앵커링 편향 보정 (2Y 단기 기준, %p 단위)
-    """
-    # 듀레이션 공급 효과는 시계에 비례해 점진 반영
+def compute_structural_overlays(horizon_months: int, weeks_since_sep: float) -> Tuple[float, float]:
     supply_bp = (
         STRUCTURAL_CONFIG["expected_debt_gdp_delta_pp"]
         * STRUCTURAL_CONFIG["cbo_tp_bp_per_pp"]
         * min(1.0, horizon_months / 12.0)
     )
-    # 점도표 발표 직후(0–6M)는 신호 유지, 6주 이상 경과·6–12M 시계에서는 시장과 SEP 괴리의 보정 계수 적용
     sep_gap = STRUCTURAL_CONFIG["market_implied_1y"] - STRUCTURAL_CONFIG["sep_dot_median_1y"]
-    staleness = min(1.0, STRUCTURAL_CONFIG["weeks_since_sep"] / 12.0)
+    staleness = min(1.0, weeks_since_sep / 12.0)
     anchor_adj_pct = 0.25 * staleness * sep_gap if horizon_months in (3, 6, 12) else 0.0
     return supply_bp / 100.0, anchor_adj_pct
 
 
 def generate_markdown_report(
     y_daily: pd.DataFrame,
+    m_raw: pd.DataFrame,
     m_feat: pd.DataFrame,
     results: Dict[int, Dict],
     top_features: pd.Series,
-) -> str:
-    latest_date = y_daily.index[-1].strftime("%Y-%m-%d")
-    cur = y_daily.iloc[-1]
-    prev = y_daily.iloc[-2]
-    chg_bp = (cur - prev) * 100.0
-
-    ffr_now = float(m_feat["FFR"].iloc[-1])
-    regime_name, _ = detect_rate_regime(ffr_now)
-    tips10 = float(m_feat["TIPS10Y"].iloc[-1])
-    bei10 = float(m_feat["BEI10Y"].iloc[-1])
-
-    lines = [
-        f"# [Python 계량·ML 금리 예측 리포트] 기준일: {latest_date}",
-        f"- **금리 정권 판정:** {regime_name} (FFR {ffr_now:.2f}%)",
-        f"- **현재 미국채 주요 금리 (전일비):** 2Y **{cur['2Y']:.2f}%** ({chg_bp['2Y']:+.1f}bp) | "
-        f"5Y **{cur['5Y']:.2f}%** ({chg_bp['5Y']:+.1f}bp) | "
-        f"10Y **{cur['10Y']:.2f}%** ({chg_bp['10Y']:+.1f}bp) | "
-        f"30Y **{cur['30Y']:.2f}%** ({chg_bp['30Y']:+.1f}bp)",
-        f"- **커브 스프레드:** 10Y-2Y **{(cur['10Y']-cur['2Y'])*100:+.1f}bp** | "
-        f"10Y-3M **{(cur['10Y']-cur['3M'])*100:+.1f}bp** | "
-        f"10Y 실질금리(TIPS) **{tips10:.2f}%** / 기대인플레(BEI) **{bei10:.2f}%**",
-        "",
-        "## 1. 시계별 DRO 하이브리드 예측표 (구조적 오프셋 반영)",
-        "| 예측 시계 | 2Y 예측 (현재비) | 10Y 예측 (현재비) | 30Y 예측 | 10Y-2Y 예상 | DRO 가중치 (RW/FADNS/RF) | 최근 24M 10Y RMSE (DRO) |",
-        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-
-    for h in HORIZONS:
-        r = results[h]
-        sup_adj, anc_adj = compute_structural_overlays(h)
-        p2 = r["pred_dro"]["2Y"] + anc_adj
-        p10 = r["pred_dro"]["10Y"] + sup_adj
-        p30 = r["pred_dro"]["30Y"] + sup_adj * 1.25
-        d2 = (p2 - cur["2Y"]) * 100.0
-        d10 = (p10 - cur["10Y"]) * 100.0
-        w = r["weights"]
-        lines.append(
-            f"| **{h}M** | {p2:.2f}% ({d2:+.0f}bp) | **{p10:.2f}% ({d10:+.0f}bp)** | "
-            f"{p30:.2f}% | {(p10-p2)*100:+.0f}bp | "
-            f"{w['RW']:.2f} / {w['FADNS']:.2f} / {w['RF']:.2f} | "
-            f"{r['rmse_10y_bps']['DRO']:.1f}bp |"
-        )
-
-    lines += [
-        "",
-        "## 2. 핵심 거시 예측 변수 중요도 TOP 8 (3M Direct-RF 기준)",
-    ]
-    for feat_name, score in top_features.items():
-        lines.append(f"- `{feat_name}`: {score * 100:.1f}%")
-
-    lines += [
-        "",
-        "## 3. 구조적 오프셋 적용 메모",
-        f"- **듀레이션 공급 오프셋:** GDP 대비 부채 +{STRUCTURAL_CONFIG['expected_debt_gdp_delta_pp']:.1f}%p 가정 시 12M 10Y TP에 "
-        f"+{STRUCTURAL_CONFIG['expected_debt_gdp_delta_pp']*STRUCTURAL_CONFIG['cbo_tp_bp_per_pp']:.1f}bp 가산",
-        f"- **점도표 앵커링 보정:** SEP 1Y 중간값({STRUCTURAL_CONFIG['sep_dot_median_1y']:.2f}%) vs 시장({STRUCTURAL_CONFIG['market_implied_1y']:.2f}%), "
-        f"발표 경과 {STRUCTURAL_CONFIG['weeks_since_sep']}주 반영",
-        "",
-        "> *※ 본 계량 모델 출력은 과거 데이터 기반 통계적 추정치이며, 최종 투자 판단의 책임은 투자자 본인에게 있습니다.*",
-    ]
-    return "\n".join(lines)
-
-
-def main() -> None:
-    y_daily, y_monthly, m_feat = load_market_dataset()
-    results, top_features = run_backtest_and_forecast(y_monthly, m_feat)
-    print("[4/5] 마크다운 예측 리포트 생성 중...")
-    report = generate_markdown_report(y_daily, m_feat, results, top_features)
-    out_file = f"daily_rate_forecast_{datetime.now().strftime('%Y-%m-%d')}.md"
-    with open(out_file, "w", encoding="utf-8") as f:
-        f.write(report)
-    print(f"[5/5] 완료! 저장 파일: {out_file}\n")
-    print(report)
-
-
-if __name__ == "__main__":
-    main()
-
+    top_macro_features: pd.Series,
+    effr_obs: Optional[Tuple[str, float]],
+    tips_obs: Optional[Tuple[str, float]],
+    bei_obs: Optional[Tuple[str, float]],
+    sep_days: int,
