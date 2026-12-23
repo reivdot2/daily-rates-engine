@@ -1,21 +1,21 @@
-name: Daily US Treasury Yield Forecast
+name: Daily US Treasury Yield Forecast & AI Briefing
 
 on:
   schedule:
-    # GitHub Actions는 UTC 기준: 22:00 UTC = 한국시간(KST) 다음 날 오전 07:00
-    # 무료 서버 지연(수 분–수십 분)을 고려해 07:20 제미나이 브리핑보다 20분 앞당김
+    # 22:00 UTC = 한국시간(KST) 다음 날 오전 07:00
     - cron: "0 22 * * *"
-  workflow_dispatch: # GitHub 웹에서 버튼으로 즉시 테스트 실행 가능
+  workflow_dispatch: # GitHub Actions 탭에서 수동 즉시 테스트 가능
 
 permissions:
   contents: write
 
 jobs:
-  run-forecast:
+  run-forecast-and-briefing:
     runs-on: ubuntu-latest
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
     steps:
       - name: 저장소 파일 가져오기
@@ -31,37 +31,101 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: 계량·ML 금리 예측 엔진 실행
+      - name: 1) 계량·ML 금리 예측 엔진 실행
         run: |
           python ust_yield_forecast_engine.py
           LATEST_FILE=$(ls -t daily_rate_forecast_*.md | head -n 1)
           cp "$LATEST_FILE" latest_rate_forecast.md
           rm -f daily_rate_forecast_*.md
 
-      - name: 최신 리포트 파일 갱신 (고정 파일명 유지)
+      - name: 2) 최신 계량 리포트 파일 갱신
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add latest_rate_forecast.md
           git diff --staged --quiet || (git commit -m "chore: update latest rate forecast" && git push)
 
-      - name: 텔레그램으로 리포트 전송
+      - name: 3) Gemini API로 통합 브리핑 생성 및 텔레그램 전송
         run: |
           python - <<'EOF'
-          import os, requests
+          import os, datetime, requests
 
           token = os.environ["TELEGRAM_BOT_TOKEN"]
           chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          gemini_key = os.environ["GEMINI_API_KEY"]
+
           with open("latest_rate_forecast.md", "r", encoding="utf-8") as f:
-              text = f.read()
+              quant_report = f.read()
 
-          # 텔레그램 메시지 길이 제한(4,096자) 초과 방지
-          if len(text) > 4000:
-              text = text[:4000] + "\n\n...(길이 제한으로 일부 생략)"
+          kst_now = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).strftime("%Y-%m-%d %H:%M KST")
 
-          url = f"https://api.telegram.org/bot{token}/sendMessage"
-          # parse_mode를 비워 두면 특수문자(_, *) 때문에 전송이 실패하지 않음
-          resp = requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=20)
-          resp.raise_for_status()
-          print("텔레그램 전송 완료")
+          prompt = f"""너는 미국 국채(UST) 및 한국 국고채(KTB) 수익률 곡선 예측·기간 프리미엄 분해·수급·통화정책 앵커링 편향 보정에 특화된 시니어 채권 퀀트·금리 전략 에이전트다.
+
+          아래 [파이썬 계량·ML 엔진 예측 결과]를 기반으로, 실시간 웹 검색으로 직전 24시간(주말/휴일 이후는 직전 영업일 이후 누적) 금리·채권 핵심 데이터와 뉴스를 교차검증해 단일 통합 브리핑을 작성해줘.
+
+          현재 시각: {kst_now}
+
+          [파이썬 계량·ML 엔진 예측 결과]
+          {quant_report}
+
+          [절대 준수 원칙]
+          1. 웹 검색으로 확인된 최신 수치·입찰 결과·뉴스만 사용하고, 미확인 항목은 절대 창작하지 말고 '조회 불가'로 표기한다.
+          2. 텔레그램 가독성을 위해 마크다운 표(|) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용해 작성한다.
+          3. 정량 예측치(bp)와 당일 시장 수급·뉴스가 일치하는지 괴리되는지 반드시 비교 해석한다.
+
+          [출력 구조]
+          [통합 미·한 국채 금리 예측 브리핑] {kst_now}
+          0. 30초 결론 & 신호등 (🟢/🟡/🔴)
+          - 정량 모델(DRO) 핵심 예측치(1M/3M/6M/12M, 2Y/10Y) 요약
+          - 당일 정성·수급 판단과의 일치/괴리 여부 1줄
+          - 퇴직연금/ETF 듀레이션 스탠스 1줄(원화 머니마켓 vs 달러 초단기국채 vs 중장기채)
+
+          1. 수익률 곡선 & 2중 분해
+          - 미국채(2Y/5Y/10Y/30Y, 10Y-2Y) 및 한국채(3Y/10Y/30Y, 원/달러)
+          - 실질금리(TIPS) vs 기대인플레(BEI), 기간 프리미엄(NY Fed ACM vs FRB KW 방향)
+
+          2. 수급·변동성·점도표 체크
+          - 최근 미국채 입찰·재무부 발행·MOVE·SOFR-IORB 동향
+          - 시장 내재 경로(CME FedWatch) vs 최신 FOMC 점도표(SEP) 괴리
+
+          3. 직전 24시간 금리 핵심 뉴스 TOP 3~4
+          - 팩트(수치) + 커브/기간 프리미엄 영향 1줄 + 출처
+
+          4. 한국 시장 전이 & 실행 체크포인트
+          - 원/달러 이중 경로 및 향후 7일 핵심 일정(KST)
+          """
+
+          # Gemini REST API 호출 (Google Search 그라운딩 포함)
+          model = "gemini-2.5-flash"
+          gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+          payload = {
+              "contents": [{"parts": [{"text": prompt}]}],
+              "tools": [{"google_search": {}}],
+              "generationConfig": {"temperature": 0.2},
+          }
+
+          resp = requests.post(gemini_url, json=payload, timeout=90)
+          if resp.status_code != 200:
+              # 그라운딩 오류나 모델 호출 실패 시, 최소한 계량 리포트 원본은 전송
+              final_text = f"[Gemini 통합 생성 실패: HTTP {resp.status_code}]\n\n{quant_report}"
+          else:
+              data = resp.json()
+              parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+              final_text = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+              if not final_text:
+                  final_text = f"[Gemini 응답 비어 있음 — 원본 계량 리포트]\n\n{quant_report}"
+
+          # 텔레그램 4,096자 제한 대응 (안전하게 3,900자 단위로 분할 전송)
+          tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
+          chunk_size = 3900
+          for i in range(0, len(final_text), chunk_size):
+              chunk = final_text[i : i + chunk_size]
+              tg_resp = requests.post(
+                  tg_url,
+                  json={"chat_id": chat_id, "text": chunk},
+                  timeout=20,
+              )
+              tg_resp.raise_for_status()
+
+          print("통합 브리핑 텔레그램 전송 완료")
           EOF
