@@ -95,25 +95,50 @@ jobs:
           - 원/달러 이중 경로 및 향후 7일 핵심 일정(KST)
           """
 
-          # Gemini REST API 호출 (Google Search 그라운딩 포함)
-          model = "gemini-2.5-flash"
-          gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-          payload = {
-              "contents": [{"parts": [{"text": prompt}]}],
-              "tools": [{"google_search": {}}],
-              "generationConfig": {"temperature": 0.2},
-          }
+          # 사용 가능한 Gemini 모델 자동 탐색 (404 방지)
+          list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={gemini_key}"
+          list_resp = requests.get(list_url, timeout=20)
+          candidates = []
+          if list_resp.status_code == 200:
+              for m in list_resp.json().get("models", []):
+                  name = m.get("name", "").replace("models/", "")
+                  methods = m.get("supportedGenerationMethods", [])
+                  if "generateContent" not in methods:
+                      continue
+                  if "flash" in name and not any(x in name for x in ["image", "audio", "tts", "lite", "thinking", "exp"]):
+                      candidates.append(name)
+              candidates.sort(reverse=True)
 
-          resp = requests.post(gemini_url, json=payload, timeout=90)
-          if resp.status_code != 200:
-              # 그라운딩 오류나 모델 호출 실패 시, 최소한 계량 리포트 원본은 전송
-              final_text = f"[Gemini 통합 생성 실패: HTTP {resp.status_code}]\n\n{quant_report}"
-          else:
-              data = resp.json()
-              parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-              final_text = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
-              if not final_text:
-                  final_text = f"[Gemini 응답 비어 있음 — 원본 계량 리포트]\n\n{quant_report}"
+          for fallback in ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]:
+              if fallback not in candidates:
+                  candidates.append(fallback)
+
+          final_text = None
+          last_err = ""
+          for model in candidates[:4]:
+              gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+              for use_search in (True, False):
+                  payload = {
+                      "contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {"temperature": 0.2},
+                  }
+                  if use_search:
+                      payload["tools"] = [{"google_search": {}}]
+                  resp = requests.post(gemini_url, json=payload, timeout=90)
+                  if resp.status_code == 200:
+                      data = resp.json()
+                      parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                      text_out = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+                      if text_out:
+                          final_text = text_out
+                          break
+                  else:
+                      last_err = f"{model} (search={use_search}): HTTP {resp.status_code}"
+              if final_text:
+                  break
+
+          if not final_text:
+              final_text = f"[Gemini 통합 생성 실패: {last_err}]\n\n{quant_report}"
 
           # 텔레그램 4,096자 제한 대응 (안전하게 3,900자 단위로 분할 전송)
           tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
