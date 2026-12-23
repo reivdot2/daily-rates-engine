@@ -1,0 +1,67 @@
+name: Daily US Treasury Yield Forecast
+
+on:
+  schedule:
+    # GitHub Actions는 UTC 기준: 22:00 UTC = 한국시간(KST) 다음 날 오전 07:00
+    # 무료 서버 지연(수 분–수십 분)을 고려해 07:20 제미나이 브리핑보다 20분 앞당김
+    - cron: "0 22 * * *"
+  workflow_dispatch: # GitHub 웹에서 버튼으로 즉시 테스트 실행 가능
+
+permissions:
+  contents: write
+
+jobs:
+  run-forecast:
+    runs-on: ubuntu-latest
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+    steps:
+      - name: 저장소 파일 가져오기
+        uses: actions/checkout@v4
+
+      - name: Python 환경 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 패키지 설치
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 계량·ML 금리 예측 엔진 실행
+        run: |
+          python ust_yield_forecast_engine.py
+          LATEST_FILE=$(ls -t daily_rate_forecast_*.md | head -n 1)
+          cp "$LATEST_FILE" latest_rate_forecast.md
+          rm -f daily_rate_forecast_*.md
+
+      - name: 최신 리포트 파일 갱신 (고정 파일명 유지)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest_rate_forecast.md
+          git diff --staged --quiet || (git commit -m "chore: update latest rate forecast" && git push)
+
+      - name: 텔레그램으로 리포트 전송
+        run: |
+          python - <<'EOF'
+          import os, requests
+
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          with open("latest_rate_forecast.md", "r", encoding="utf-8") as f:
+              text = f.read()
+
+          # 텔레그램 메시지 길이 제한(4,096자) 초과 방지
+          if len(text) > 4000:
+              text = text[:4000] + "\n\n...(길이 제한으로 일부 생략)"
+
+          url = f"https://api.telegram.org/bot{token}/sendMessage"
+          # parse_mode를 비워 두면 특수문자(_, *) 때문에 전송이 실패하지 않음
+          resp = requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=20)
+          resp.raise_for_status()
+          print("텔레그램 전송 완료")
+          EOF
