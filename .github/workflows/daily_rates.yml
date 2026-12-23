@@ -66,17 +66,14 @@ jobs:
               datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)
           ).strftime("%Y-%m-%d %H:%M KST")
 
-
           def fetch_fred_recent(series_id, max_obs=6):
-              """최신 관측치부터 최대 max_obs개의 유효 (날짜, 값) 튜플 반환"""
               url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
               try:
                   r = requests.get(url, timeout=15)
                   if r.status_code != 200:
                       return None
-                  lines = r.text.strip().splitlines()
                   found = []
-                  for line in reversed(lines[1:]):
+                  for line in reversed(r.text.strip().splitlines()[1:]):
                       parts = line.split(",")
                       if len(parts) >= 2 and parts[1].strip() not in ("", "."):
                           found.append((parts[0].strip(), float(parts[1].strip())))
@@ -85,7 +82,6 @@ jobs:
                   return found if found else None
               except Exception:
                   return None
-
 
           def classify_sofr_iorb(spread_bp):
               if spread_bp <= 0.0:
@@ -96,24 +92,17 @@ jobs:
                   return "주의(조달 압력 확대)"
               return "경보(단기 조달 유동성 경색 위험)"
 
-
           def fetch_rss_headlines(url, limit=6, exclude_keywords=()):
               items = []
               try:
-                  r = requests.get(
-                      url,
-                      headers={"User-Agent": "Mozilla/5.0"},
-                      timeout=15,
-                  )
+                  r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
                   if r.status_code != 200:
                       return items
                   root = ET.fromstring(r.content)
                   for node in root.findall(".//item"):
                       title = (node.findtext("title") or "").strip()
                       pub = (node.findtext("pubDate") or "").strip()
-                      if not title:
-                          continue
-                      if any(kw in title for kw in exclude_keywords):
+                      if not title or any(kw in title for kw in exclude_keywords):
                           continue
                       items.append(f"- {title} ({pub})")
                       if len(items) >= limit:
@@ -122,9 +111,8 @@ jobs:
                   return []
               return items
 
-
           def build_live_context():
-              fred_targets = [
+              targets = [
                   ("10Y 실질금리(DFII10)", "DFII10", "%", "bp", False),
                   ("10Y 기대인플레(T10YIE)", "T10YIE", "%", "bp", False),
                   ("10Y 기간프리미엄-KW(THREEFYTP10, 주간 갱신)", "THREEFYTP10", "%", "bp", True),
@@ -136,171 +124,29 @@ jobs:
                   ("하이일드 OAS(BAMLH0A0HYM2)", "BAMLH0A0HYM2", "%p", "bp", False),
                   ("원/달러 참고환율(DEXKOUS, 주간 H.10 발표 시차 — 당일 실시간 심리 판정 불가)", "DEXKOUS", "원", "won", False),
               ]
-              fred_lines = []
-              raw_vals = {}
-              for label, sid, unit, diff_type, show_weekly in fred_targets:
+              lines, raw = [], {}
+              for label, sid, unit, dtype, show_wk in targets:
                   obs = fetch_fred_recent(sid, max_obs=6)
-                  if obs:
-                      dt, val = obs[0]
-                      raw_vals[sid] = (dt, val)
-                      parts_str = []
-                      if len(obs) >= 2:
-                          prev_dt, prev_val = obs[1]
-                          if diff_type == "bp":
-                              diff_bp = (val - prev_val) * 100.0
-                              parts_str.append(f"직전 {prev_dt} 대비 {diff_bp:+.1f}bp")
-                          else:
-                              diff_w = val - prev_val
-                              parts_str.append(f"직전 {prev_dt} 대비 {diff_w:+.1f}원")
-                      if show_weekly and len(obs) >= 6:
-                          wk_dt, wk_val = obs[5]
-                          wk_bp = (val - wk_val) * 100.0
-                          parts_str.append(f"5영업일 전 {wk_dt} 대비 {wk_bp:+.1f}bp")
-                      delta_str = f" ({', '.join(parts_str)})" if parts_str else ""
-                      fmt_val = f"{val:.3f}" if sid == "THREEFYTP10" else f"{val:.2f}"
-                      fred_lines.append(f"- {label}: {fmt_val}{unit}{delta_str} [기준일: {dt}]")
-                  else:
-                      fred_lines.append(f"- {label}: 조회 불가")
+                  if not obs:
+                      lines.append(f"- {label}: 조회 불가")
+                      continue
+                  dt, val = obs[0]
+                  raw[sid] = (dt, val)
+                  notes = []
+                  if len(obs) >= 2:
+                      pdt, pval = obs[1]
+                      if dtype == "bp":
+                          notes.append(f"직전 {pdt} 대비 {(val - pval) * 100.0:+.1f}bp")
+                      else:
+                          notes.append(f"직전 {pdt} 대비 {val - pval:+.1f}원")
+                  if show_wk and len(obs) >= 6:
+                      wdt, wval = obs[5]
+                      notes.append(f"5영업일 전 {wdt} 대비 {(val - wval) * 100.0:+.1f}bp")
+                  delta = f" ({', '.join(notes)})" if notes else ""
+                  fv = f"{val:.3f}" if sid == "THREEFYTP10" else f"{val:.2f}"
+                  lines.append(f"- {label}: {fv}{unit}{delta} [기준일: {dt}]")
 
-              if "DFII10" in raw_vals and "T10YIE" in raw_vals:
-                  dt_r, val_r = raw_vals["DFII10"]
-                  dt_b, val_b = raw_vals["T10YIE"]
-                  implied_10y = val_r + val_b
-                  mismatch_note = (
-                      " (기준일 일치)"
-                      if dt_r == dt_b
-                      else f" (시차 유의: DFII10 {dt_r} vs T10YIE {dt_b})"
-                  )
-                  fred_lines.append(
-                      f"- 실질+기대인플레 합산(DFII10+T10YIE): {implied_10y:.2f}%{mismatch_note}"
-                  )
-
-              if "SOFR" in raw_vals and "IORB" in raw_vals:
-                  dt_s, val_s = raw_vals["SOFR"]
-                  dt_i, val_i = raw_vals["IORB"]
-                  sofr_iorb_bp = (val_s - val_i) * 100.0
-                  status = classify_sofr_iorb(sofr_iorb_bp)
-                  date_note = (
-                      "기준일 일치"
-                      if dt_s == dt_i
-                      else f"시차 유의: SOFR {dt_s} vs IORB {dt_i} — IORB는 보통 FOMC 변경일 외 고정"
-                  )
-                  fred_lines.append(
-                      f"- SOFR-IORB 스프레드(계산): {sofr_iorb_bp:+.1f}bp [{date_note}] -> 판정: {status}"
-                  )
-
-              en_q = urllib.parse.quote(
-                  '(US Treasury yield OR FOMC OR Treasury auction OR buyback OR term premium) -crypto when:2d'
-              )
-              kr_q = urllib.parse.quote(
-                  '(국채금리 OR 국고채 OR 한국은행 금리 OR 금통위) -녹색채권 -ESG -사회적채권 -지속가능채권 -지속가능연계채권 when:2d'
-              )
-
-              en_rss = fetch_rss_headlines(
-                  f"https://news.google.com/rss/search?q={en_q}&hl=en-US&gl=US&ceid=US:en",
-                  limit=6,
-                  exclude_keywords=("crypto", "Bitcoin"),
-              )
-              kr_rss = fetch_rss_headlines(
-                  f"https://news.google.com/rss/search?q={kr_q}&hl=ko&gl=KR&ceid=KR:ko",
-                  limit=6,
-                  exclude_keywords=("녹색채권", "ESG", "사회적채권", "지속가능채권", "지속가능연계채권"),
-              )
-
-              sections = ["[실측 FRED 최신 일간 스냅샷 (기준일 필수 보존)]"]
-              sections.extend(fred_lines)
-              sections.append("\n[최근 48시간 영문 금리·채권 뉴스 RSS (제목·게시시각만 제공)]")
-              sections.extend(en_rss if en_rss else ["- 조회 불가"])
-              sections.append("\n[최근 48시간 국내 금리·국고채 뉴스 RSS (제목·게시시각만 제공, ESG/녹색채권 제외)]")
-              sections.extend(kr_rss if kr_rss else ["- 조회 불가"])
-              return "\n".join(sections)
-
-
-          def discover_models(api_key):
-              exclude_tokens = (
-                  "image", "audio", "tts", "thinking", "embed",
-                  "live", "robotics", "computer-use", "exp", "learnlm", "gemma",
-              )
-              lite_stable, flash_stable, pro_stable, other_flash = [], [], [], []
-              try:
-                  url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-                  resp = requests.get(url, timeout=20)
-                  if resp.status_code != 200:
-                      print(f"모델 목록 조회 실패: HTTP {resp.status_code}")
-                      return ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
-                  for m in resp.json().get("models", []):
-                      name = m.get("name", "").replace("models/", "")
-                      methods = m.get("supportedGenerationMethods", [])
-                      if "generateContent" not in methods:
-                          continue
-                      if any(tok in name for tok in exclude_tokens):
-                          continue
-                      is_unstable = any(tok in name for tok in ("preview", "latest"))
-                      if "flash-lite" in name:
-                          (other_flash if is_unstable else lite_stable).append(name)
-                      elif "flash" in name:
-                          (other_flash if is_unstable else flash_stable).append(name)
-                      elif "pro" in name and not is_unstable:
-                          pro_stable.append(name)
-              except Exception as e:
-                  print(f"모델 목록 예외: {type(e).__name__}: {e}")
-                  return ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
-
-              lite_stable.sort(reverse=True)
-              flash_stable.sort(reverse=True)
-              pro_stable.sort(reverse=True)
-              other_flash.sort(reverse=True)
-
-              ordered = []
-              if flash_stable:
-                  ordered.append(flash_stable[0])
-              ordered.extend(lite_stable[:3])
-              ordered.extend(flash_stable[1:4])
-              ordered.extend(pro_stable[:1])
-              ordered.extend(other_flash[:1])
-
-              deduped = []
-              for name in ordered:
-                  if name not in deduped:
-                      deduped.append(name)
-              return deduped if deduped else ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
-
-
-          def extract_error_msg(resp):
-              try:
-                  return (resp.json().get("error") or {}).get("message", "")[:90]
-              except Exception:
-                  return ""
-
-
-          def send_telegram(text):
-              tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
-              chunk_size = 3900
-              for i in range(0, len(text), chunk_size):
-                  chunk = text[i : i + chunk_size]
-                  tg_resp = requests.post(
-                      tg_url,
-                      json={"chat_id": chat_id, "text": chunk},
-                      timeout=20,
-                  )
-                  tg_resp.raise_for_status()
-
-
-          live_context = build_live_context()
-          print("=== 수집된 실측 컨텍스트 ===")
-          print(live_context[:1400])
-
-          prompt = f"""너는 미국 국채(UST) 및 한국 국고채(KTB) 수익률 곡선 예측·기간 프리미엄 분해·수급·통화정책 앵커링 편향 보정에 특화된 시니어 채권 퀀트·금리 전략 에이전트다.
-
-          아래 [파이썬 계량·ML 엔진 예측 결과]와 [실측 FRED 최신 일간 스냅샷 & 최근 48시간 RSS 뉴스]를 기반으로 단일 통합 브리핑을 작성해줘. 실시간 웹 검색 도구가 켜져 있다면 추가 최신 수치(NY Fed ACM, MOVE, 국고채 3Y/10Y/30Y, 실시간 원/달러, CME FedWatch, 최근 입찰 세부 결과)를 교차검증하고, 꺼져 있다면 아래 제공된 데이터만 사용한다.
-
-          현재 시각: {kst_now}
-
-          [파이썬 계량·ML 엔진 예측 결과]
-          {quant_report}
-
-          {live_context}
-
-          [절대 준수 규칙 — 위반 금지]
-          1. 영문 단위 환산 엄수: $1B(billion) = 10억 달러, $6B = 60억 달러, $13B = 130억 달러, $1M(million) = 100만 달러. billion을 억으로 10배 축소 오역하지 않는다. 또한 같은 글 안에서 "역대급"과 "지난 X월 이후 최고"처럼 서로 모순되는 최상급 표현을 쓰지 않는다.
-          2. 기준일 보존 및 정확한 표현 엄수: 제공된 모든 FRED·미국채·계량 수치 옆의 [기준일: YYYY-MM-DD] 또는 (기준일: YYYY-MM-DD)를 삭제하지 말고 그대로 표기한다. DFII10과 T10YIE, SOFR과 IORB의 기준일이 다르면 시차를 명시한다. DEXKOUS(원/달러)는 주간 H.10 발표 시차가 있는 참고치이므로 실시간 장중 환율과 구분하고, 당일의 '위험선호 안정' 또는 '위험회피' 근거로 단정하지 않는다. 입력된 관측치(예: 10Y 5.02%) 자체를 두고 "5.02%를 상
+              if "DFII10" in raw and "T10YIE" in raw:
+                  dr, vr = raw["DFII10"]
+                  db, vb = raw["T10YIE"]
+                  mnote
