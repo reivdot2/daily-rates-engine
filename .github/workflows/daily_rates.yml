@@ -45,12 +45,13 @@ jobs:
           git add latest_rate_forecast.md
           git diff --staged --quiet || (git commit -m "chore: update latest rate forecast" && git push)
 
-      - name: 3) Gemini API로 통합 브리핑 생성 및 텔레그램 전송
+      - name: 3) FRED·RSS 실측 수집 + Gemini 통합 브리핑 + 텔레그램 전송
         run: |
           python - <<'EOF'
           import os
           import time
           import datetime
+          import xml.etree.ElementTree as ET
           import requests
 
           token = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -60,75 +61,221 @@ jobs:
           with open("latest_rate_forecast.md", "r", encoding="utf-8") as f:
               quant_report = f.read()
 
-          kst_now = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)).strftime("%Y-%m-%d %H:%M KST")
+          kst_now = (
+              datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)
+          ).strftime("%Y-%m-%d %H:%M KST")
+
+
+          def fetch_fred_latest(series_id):
+              url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+              try:
+                  r = requests.get(url, timeout=15)
+                  if r.status_code != 200:
+                      return None
+                  lines = r.text.strip().splitlines()
+                  for line in reversed(lines[1:]):
+                      parts = line.split(",")
+                      if len(parts) >= 2 and parts[1].strip() not in ("", "."):
+                          return parts[0].strip(), float(parts[1].strip())
+              except Exception:
+                  return None
+              return None
+
+
+          def fetch_rss_headlines(url, limit=5):
+              items = []
+              try:
+                  r = requests.get(
+                      url,
+                      headers={"User-Agent": "Mozilla/5.0"},
+                      timeout=15,
+                  )
+                  if r.status_code != 200:
+                      return items
+                  root = ET.fromstring(r.content)
+                  for node in root.findall(".//item")[:limit]:
+                      title = (node.findtext("title") or "").strip()
+                      pub = (node.findtext("pubDate") or "").strip()
+                      if title:
+                          items.append(f"- {title} ({pub})")
+              except Exception:
+                  return []
+              return items
+
+
+          def build_live_context():
+              fred_targets = [
+                  ("10Y 실질금리(DFII10)", "DFII10", "%"),
+                  ("10Y 기대인플레(T10YIE)", "T10YIE", "%"),
+                  ("10Y-2Y 스프레드", "T10Y2Y", "%p"),
+                  ("10Y-3M 스프레드", "T10Y3M", "%p"),
+                  ("SOFR", "SOFR", "%"),
+                  ("IORB", "IORB", "%"),
+                  ("EFFR", "EFFR", "%"),
+                  ("하이일드 OAS(BAMLH0A0HYM2)", "BAMLH0A0HYM2", "%p"),
+              ]
+              fred_lines = []
+              raw_vals = {}
+              for label, sid, unit in fred_targets:
+                  res = fetch_fred_latest(sid)
+                  if res:
+                      dt, val = res
+                      raw_vals[sid] = (dt, val)
+                      fred_lines.append(f"- {label}: {val:.2f}{unit} (기준일: {dt})")
+                  else:
+                      fred_lines.append(f"- {label}: 조회 불가")
+
+              if "SOFR" in raw_vals and "IORB" in raw_vals:
+                  sofr_iorb_bp = (raw_vals["SOFR"][1] - raw_vals["IORB"][1]) * 100.0
+                  fred_lines.append(
+                      f"- SOFR-IORB 스프레드(계산): {sofr_iorb_bp:+.1f}bp"
+                  )
+
+              en_rss = fetch_rss_headlines(
+                  "https://news.google.com/rss/search?q=US+Treasury+yield+OR+FOMC+OR+bond+auction+when:2d&hl=en-US&gl=US&ceid=US:en",
+                  limit=5,
+              )
+              kr_rss = fetch_rss_headlines(
+                  "https://news.google.com/rss/search?q=%EA%B5%AD%EC%B1%84%EA%B8%88%EB%A6%AC+OR+%EA%B5%AD%EA%B3%A0%EC%B1%84+OR+%ED%95%9C%EA%B5%AD%EC%9D%80%ED%96%89+%EA%B8%88%EB%A6%AC+when:2d&hl=ko&gl=KR&ceid=KR:ko",
+                  limit=5,
+              )
+
+              sections = ["[실측 FRED 최신 일간 스냅샷 (발표 시차 없음)]"]
+              sections.extend(fred_lines)
+              sections.append("\n[최근 48시간 영문 금리·채권 뉴스 RSS]")
+              sections.extend(en_rss if en_rss else ["- 조회 불가"])
+              sections.append("\n[최근 48시간 국내 금리·국고채 뉴스 RSS]")
+              sections.extend(kr_rss if kr_rss else ["- 조회 불가"])
+              return "\n".join(sections)
+
+
+          def discover_models(api_key):
+              exclude_tokens = (
+                  "image", "audio", "tts", "thinking", "embed",
+                  "live", "robotics", "computer-use", "exp", "learnlm", "gemma",
+              )
+              lite_stable, flash_stable, pro_stable, other_flash = [], [], [], []
+              try:
+                  url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+                  resp = requests.get(url, timeout=20)
+                  if resp.status_code != 200:
+                      print(f"모델 목록 조회 실패: HTTP {resp.status_code}")
+                      return ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+                  for m in resp.json().get("models", []):
+                      name = m.get("name", "").replace("models/", "")
+                      methods = m.get("supportedGenerationMethods", [])
+                      if "generateContent" not in methods:
+                          continue
+                      if any(tok in name for tok in exclude_tokens):
+                          continue
+                      is_unstable = any(tok in name for tok in ("preview", "latest"))
+                      if "flash-lite" in name:
+                          (other_flash if is_unstable else lite_stable).append(name)
+                      elif "flash" in name:
+                          (other_flash if is_unstable else flash_stable).append(name)
+                      elif "pro" in name and not is_unstable:
+                          pro_stable.append(name)
+              except Exception as e:
+                  print(f"모델 목록 예외: {type(e).__name__}: {e}")
+                  return ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+
+              lite_stable.sort(reverse=True)
+              flash_stable.sort(reverse=True)
+              pro_stable.sort(reverse=True)
+              other_flash.sort(reverse=True)
+
+              ordered = []
+              # 1) 안정 flash 1개 -> 2) 과부하 적은 flash-lite -> 3) 나머지 안정 flash -> 4) pro/기타
+              if flash_stable:
+                  ordered.append(flash_stable[0])
+              ordered.extend(lite_stable[:3])
+              ordered.extend(flash_stable[1:4])
+              ordered.extend(pro_stable[:1])
+              ordered.extend(other_flash[:1])
+
+              deduped = []
+              for name in ordered:
+                  if name not in deduped:
+                      deduped.append(name)
+              return deduped if deduped else ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+
+
+          def extract_error_msg(resp):
+              try:
+                  return (resp.json().get("error") or {}).get("message", "")[:90]
+              except Exception:
+                  return ""
+
+
+          def send_telegram(text):
+              tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
+              chunk_size = 3900
+              for i in range(0, len(text), chunk_size):
+                  chunk = text[i : i + chunk_size]
+                  tg_resp = requests.post(
+                      tg_url,
+                      json={"chat_id": chat_id, "text": chunk},
+                      timeout=20,
+                  )
+                  tg_resp.raise_for_status()
+
+
+          live_context = build_live_context()
+          print("=== 수집된 실측 컨텍스트 ===")
+          print(live_context[:800])
 
           prompt = f"""너는 미국 국채(UST) 및 한국 국고채(KTB) 수익률 곡선 예측·기간 프리미엄 분해·수급·통화정책 앵커링 편향 보정에 특화된 시니어 채권 퀀트·금리 전략 에이전트다.
 
-          아래 [파이썬 계량·ML 엔진 예측 결과]를 기반으로, 실시간 웹 검색으로 직전 24시간(주말/휴일 이후는 직전 영업일 이후 누적) 금리·채권 핵심 데이터와 뉴스를 교차검증해 단일 통합 브리핑을 작성해줘.
+          아래 [파이썬 계량·ML 엔진 예측 결과]와 [실측 FRED 일간 스냅샷 & 최근 48시간 RSS 뉴스]를 기반으로 단일 통합 브리핑을 작성해줘. 실시간 웹 검색 도구가 켜져 있다면 추가 최신 수치(NY Fed ACM, FRB KW, MOVE, 국고채, 원/달러, CME FedWatch, 최근 입찰 결과)를 교차검증하고, 꺼져 있다면 아래 제공된 데이터만 사용한다.
 
           현재 시각: {kst_now}
 
           [파이썬 계량·ML 엔진 예측 결과]
           {quant_report}
 
+          {live_context}
+
           [절대 준수 원칙]
-          1. 웹 검색으로 확인된 최신 수치·입찰 결과·뉴스만 사용하고, 미확인 항목은 절대 창작하지 말고 '조회 불가'로 표기한다.
-          2. 텔레그램 가독성을 위해 마크다운 표(|) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용해 작성한다.
-          3. 정량 예측치(bp)와 당일 시장 수급·뉴스가 일치하는지 괴리되는지 반드시 비교 해석한다.
+          1. 제공된 데이터와 (활성화된 경우) 웹 검색 결과에 확인된 수치·기사만 사용하고, 확인되지 않은 항목(예: ACM/KW, MOVE, KTB, CME FedWatch, 입찰 결과 등)은 절대 창작하지 말고 '조회 불가'로 표기한다.
+          2. 계량 리포트 내 TIPS·BEI는 발표 시차 보정(2개월 래그) 값일 수 있으므로, [실측 FRED 최신 일간 스냅샷]의 DFII10·T10YIE를 최신 실질·기대인플레 기준으로 우선 사용한다.
+          3. 텔레그램 가독성을 위해 마크다운 표(|)나 과도한 별표(**) 대신 깔끔한 불릿과 짧은 줄바꿈을 사용한다.
+          4. 정량 예측치(bp, DRO 가중치, 커브 스티프닝)와 당일 실측 지표·뉴스 방향이 일치하는지 괴리되는지 반드시 비교 해석한다.
 
           [출력 구조]
           [통합 미·한 국채 금리 예측 브리핑] {kst_now}
           0. 30초 결론 & 신호등 (🟢/🟡/🔴)
           - 정량 모델(DRO) 핵심 예측치(1M/3M/6M/12M, 2Y/10Y) 요약
-          - 당일 정성·수급 판단과의 일치/괴리 여부 1줄
+          - 당일 실측·뉴스 흐름과의 일치/괴리 여부 1줄
           - 퇴직연금/ETF 듀레이션 스탠스 1줄(원화 머니마켓 vs 달러 초단기국채 vs 중장기채)
 
           1. 수익률 곡선 & 2중 분해
-          - 미국채(2Y/5Y/10Y/30Y, 10Y-2Y) 및 한국채(3Y/10Y/30Y, 원/달러)
-          - 실질금리(TIPS) vs 기대인플레(BEI), 기간 프리미엄(NY Fed ACM vs FRB KW 방향)
+          - 미국채(2Y/5Y/10Y/30Y, 10Y-2Y, 10Y-3M) 및 한국채(3Y/10Y/30Y, 원/달러 — 미확인 시 조회 불가)
+          - 최신 실질금리(DFII10) vs 기대인플레(T10YIE), 기간 프리미엄(ACM/KW)
 
-          2. 수급·변동성·점도표 체크
-          - 최근 미국채 입찰·재무부 발행·MOVE·SOFR-IORB 동향
-          - 시장 내재 경로(CME FedWatch) vs 최신 FOMC 점도표(SEP) 괴리
+          2. 수급·조달 유동성·점도표 체크
+          - SOFR-IORB, EFFR, 하이일드 OAS, 입찰·MOVE·TBAC(미확인 항목 조회 불가 표기)
+          - 점도표 앵커링 편향 메모(계량엔진 오프셋 수치 기반 + 추가 확인 가능 항목)
 
-          3. 직전 24시간 금리 핵심 뉴스 TOP 3–4
-          - 팩트(수치) + 커브/기간 프리미엄 영향 1줄 + 출처
+          3. 최근 금리 핵심 뉴스 TOP 3–4
+          - 제공된 RSS(또는 검색 결과) 기반 팩트 1줄 + 커브/기간 프리미엄 영향 1줄
 
-          4. 한국 시장 전이 & 실행 체크포인트
-          - 원/달러 이중 경로 및 향후 7일 핵심 일정(KST)
+          4. 한국 시장 전이 & 실전 체크포인트
+          - 원/달러 이중 경로 및 이번 주 핵심 확인 변수
           """
 
-          # 사용 가능한 Gemini 모델 자동 탐색 (안정 버전 우선, -latest는 후순위)
-          stable_candidates, other_candidates = [], []
-          try:
-              list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={gemini_key}"
-              list_resp = requests.get(list_url, timeout=20)
-              if list_resp.status_code == 200:
-                  for m in list_resp.json().get("models", []):
-                      name = m.get("name", "").replace("models/", "")
-                      methods = m.get("supportedGenerationMethods", [])
-                      if "generateContent" not in methods:
-                          continue
-                      if "flash" in name and not any(x in name for x in ["image", "audio", "tts", "thinking", "exp"]):
-                          if "latest" in name:
-                              other_candidates.append(name)
-                          else:
-                              stable_candidates.append(name)
-                  stable_candidates.sort(reverse=True)
-                  other_candidates.sort(reverse=True)
-          except requests.RequestException:
-              pass
-
-          candidates = stable_candidates + other_candidates
-          for fallback in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]:
-              if fallback not in candidates:
-                  candidates.append(fallback)
+          candidates = discover_models(gemini_key)
+          print(f"호출 후보 모델 순서: {candidates}")
 
           final_text = None
+          used_model = ""
+          used_mode = ""
           errors = []
-          for model in candidates[:6]:
-              gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-              for use_search in (True, False):
+          search_allowed = True
+
+          for model in candidates:
+              modes = [True, False] if search_allowed else [False]
+              for use_search in modes:
+                  gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
                   payload = {
                       "contents": [{"parts": [{"text": prompt}]}],
                       "generationConfig": {"temperature": 0.2},
@@ -136,28 +283,50 @@ jobs:
                   if use_search:
                       payload["tools"] = [{"google_search": {}}]
 
-                  for attempt in range(2):  # 503/429 시 1회 재시도
+                  max_attempts = 1 if use_search else 2
+                  for attempt in range(max_attempts):
                       try:
-                          resp = requests.post(gemini_url, json=payload, timeout=90)
+                          resp = requests.post(gemini_url, json=payload, timeout=60)
                       except requests.RequestException as e:
-                          errors.append(f"{model}(s={int(use_search)}):{type(e).__name__}")
+                          tag = f"{model}(s={int(use_search)}):{type(e).__name__}"
+                          print(f"실패 -> {tag}")
+                          errors.append(tag)
                           break
 
                       if resp.status_code == 200:
                           data = resp.json()
-                          parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                          text_out = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+                          cands = data.get("candidates") or []
+                          parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+                          text_out = "\n".join(
+                              p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p
+                          ).strip()
                           if text_out:
                               final_text = text_out
+                              used_model = model
+                              used_mode = "실시간 웹 검색" if use_search else "FRED 실측+RSS"
+                              print(f"성공 -> {model} (mode={used_mode})")
                               break
-                          errors.append(f"{model}(s={int(use_search)}):empty")
+                          tag = f"{model}(s={int(use_search)}):empty"
+                          print(f"실패 -> {tag}")
+                          errors.append(tag)
                           break
 
-                      if resp.status_code in (429, 503) and attempt == 0:
-                          time.sleep(5)
-                          continue
+                      err_msg = extract_error_msg(resp)
+                      tag = f"{model}(s={int(use_search)}):{resp.status_code}"
+                      print(f"실패 -> {tag} | {err_msg}")
+                      errors.append(tag)
 
-                      errors.append(f"{model}(s={int(use_search)}):{resp.status_code}")
+                      # google_search 그라운딩 쿼터/권한 차단 시 이후 모델은 검색 OFF로 즉시 진행
+                      if use_search and resp.status_code in (403, 429):
+                          print("-> Google Search 그라운딩 제한 감지: 이후 모델은 FRED+RSS 모드로 전환")
+                          search_allowed = False
+                          time.sleep(2)
+                          break
+
+                      # 검색 OFF에서 503 일시 과부하만 1회 재시도
+                      if (not use_search) and resp.status_code == 503 and attempt == 0:
+                          time.sleep(4)
+                          continue
                       break
 
                   if final_text:
@@ -165,21 +334,17 @@ jobs:
               if final_text:
                   break
 
-          if not final_text:
-              last_err = ", ".join(errors[-6:])
-              final_text = f"[Gemini 통합 생성 실패: {last_err}]\n\n{quant_report}"
-
-          # 텔레그램 4,096자 제한 대응 (안전하게 3,900자 단위로 분할 전송)
-          tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
-          chunk_size = 3900
-          for i in range(0, len(final_text), chunk_size):
-              chunk = final_text[i : i + chunk_size]
-              tg_resp = requests.post(
-                  tg_url,
-                  json={"chat_id": chat_id, "text": chunk},
-                  timeout=20,
+          if final_text:
+              final_text = f"{final_text}\n\n[생성 메타: {used_model} | 모드: {used_mode}]"
+          else:
+              err_summary = ", ".join(errors[:8])
+              final_text = (
+                  f"[Gemini 통합 생성 실패: {err_summary}]\n"
+                  f"(상세 사유는 GitHub Actions 로그에서 확인 가능)\n\n"
+                  f"{live_context}\n\n"
+                  f"{quant_report}"
               )
-              tg_resp.raise_for_status()
 
-          print("통합 브리핑 텔레그램 전송 완료")
+          send_telegram(final_text)
+          print("텔레그램 전송 완료")
           EOF
